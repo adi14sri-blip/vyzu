@@ -26,6 +26,8 @@ const envSchema = z.object({
   JWT_ACCESS_TTL: z.string().regex(/^\d+[smhd]$/).default("15m"),
   REFRESH_TOKEN_TTL_DAYS: z.coerce.number().int().positive().max(365).default(30),
   WEB_ORIGIN: z.string().url().default("http://localhost:8081"),
+  // Extra comma-separated origins allowed by CORS (e.g. the Render Static Site).
+  ALLOWED_ORIGINS: optionalEnvString,
   S3_ENDPOINT: z.string().url().optional(),
   S3_REGION: z.string().default("us-east-1"),
   S3_BUCKET: z.string().default("vyzu-media"),
@@ -84,3 +86,33 @@ if (!parsed.success) {
 }
 
 export const config = parsed.data;
+
+/**
+ * Explicit CORS allowlist: the configured WEB_ORIGIN, any comma-separated
+ * ALLOWED_ORIGINS, the Render Static Site origin, and local dev servers.
+ * Never use a wildcard on authenticated routes.
+ */
+export function getAllowedOrigins(): string[] {
+  const candidates = [
+    config.WEB_ORIGIN,
+    ...(config.ALLOWED_ORIGINS?.split(",") ?? []),
+    "https://vyzu-web.onrender.com",
+    "http://localhost:8081",
+    "http://localhost:19006",
+    "http://localhost:3000"
+  ];
+  const origins = new Set<string>();
+  for (const candidate of candidates) {
+    try {
+      origins.add(new URL(candidate.trim()).origin);
+    } catch {
+      // Ignore malformed entries instead of failing startup.
+    }
+  }
+  return [...origins];
+}
+
+export function isAllowedOrigin(origin: string | undefined): boolean {
+  if (!origin) return true; // Same-origin / server-to-server requests carry no Origin header.
+  return getAllowedOrigins().includes(origin);
+}

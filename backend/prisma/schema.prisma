@@ -84,6 +84,15 @@ enum ConversationKind {
   GROUP
 }
 
+/// Anti-spam firewall state for conversations started by a non-contact.
+/// PENDING requests only appear in the recipient's Requests tab until they
+/// explicitly accept or block the sender.
+enum RequestState {
+  PENDING
+  ACCEPTED
+  BLOCKED
+}
+
 enum MessageKind {
   TEXT
   MEDIA
@@ -178,6 +187,8 @@ model User {
   displayName           String                @db.VarChar(80)
   email                 String?               @unique @db.VarChar(320)
   phone                 String?               @unique @db.VarChar(32)
+  /// Public half of the client-side E2EE identity key (ECDH P-256 JWK).
+  e2eePublicKey         Json?
   bio                   String?               @db.VarChar(500)
   website               String?               @db.VarChar(2048)
   avatarMediaId         String?
@@ -907,12 +918,13 @@ model ProfileHighlightStory {
 }
 
 model Conversation {
-  id          String                @id @default(cuid())
-  kind        ConversationKind
-  title       String?               @db.VarChar(120)
-  createdById String
-  vanishMode  Boolean               @default(false)
-  createdAt   DateTime              @default(now()) @db.Timestamptz(6)
+  id           String                @id @default(cuid())
+  kind         ConversationKind
+  title        String?               @db.VarChar(120)
+  createdById  String
+  vanishMode   Boolean               @default(false)
+  requestState RequestState          @default(ACCEPTED)
+  createdAt    DateTime              @default(now()) @db.Timestamptz(6)
   updatedAt   DateTime              @updatedAt @db.Timestamptz(6)
   createdBy   User                  @relation("ConversationCreator", fields: [createdById], references: [id], onDelete: Cascade)
   members     ConversationMember[]
@@ -946,6 +958,8 @@ model Message {
   sharedPostId   String?
   sharedReelId   String?
   redPacketId    String?
+  /// Optional group-chat topic/thread tag (e.g. general, design, launch).
+  topic          String?           @db.VarChar(40)
   createdAt      DateTime          @default(now()) @db.Timestamptz(6)
   editedAt       DateTime?         @db.Timestamptz(6)
   deletedAt      DateTime?         @db.Timestamptz(6)

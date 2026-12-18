@@ -65,7 +65,7 @@ export const inboxMessageInclude = {
 export function inboxConversationInclude(now = new Date()) {
   return {
     members: {
-      include: { user: { select: { id: true, username: true, displayName: true } } },
+      include: { user: { select: { id: true, username: true, displayName: true, e2eePublicKey: true } } },
       orderBy: { joinedAt: "asc" }
     },
     messages: {
@@ -89,6 +89,7 @@ export interface InboxMessageDto {
   createdAt: string;
   expiresAt: string | null;
   source: InboxSource;
+  topic: string | null;
   sender: { id: string; username: string; displayName: string; avatarUrl: string | null };
   reactions: Array<{ userId: string; emoji: string }>;
 }
@@ -103,6 +104,7 @@ export function toInboxMessageDto(message: InboxMessageRecord): InboxMessageDto 
     createdAt: message.createdAt.toISOString(),
     expiresAt: message.expiresAt?.toISOString() ?? null,
     source: messageSource(message.id),
+    topic: message.topic ?? null,
     sender: {
       id: message.sender.id,
       username: message.sender.username,
@@ -120,6 +122,8 @@ export function toInboxConversationDto(conversation: InboxConversationRecord, un
     title: conversation.title,
     source: conversationSource(conversation.id),
     vanishMode: conversation.vanishMode,
+    requestState: conversation.requestState,
+    createdById: conversation.createdById,
     unreadCount: unreadCount ?? 0,
     createdAt: conversation.createdAt.toISOString(),
     updatedAt: conversation.updatedAt.toISOString(),
@@ -131,7 +135,8 @@ export function toInboxConversationDto(conversation: InboxConversationRecord, un
         id: member.user.id,
         username: member.user.username,
         displayName: member.user.displayName,
-        avatarUrl: avatarUrlForUsername(member.user.username)
+        avatarUrl: avatarUrlForUsername(member.user.username),
+        e2eePublicKey: member.user.e2eePublicKey ?? null
       }
     })),
     messages: conversation.messages.map(toInboxMessageDto)

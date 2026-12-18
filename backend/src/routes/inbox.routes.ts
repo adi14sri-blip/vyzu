@@ -1,9 +1,10 @@
-import { ConversationKind, FollowStatus, MessageKind, Prisma } from "@prisma/client";
+import { ConversationKind, FollowStatus, MessageKind, Prisma, RequestState } from "@prisma/client";
 import { Router } from "express";
 import { z } from "zod";
 import { getAuthenticatedUser } from "../auth";
 import { prisma } from "../db";
 import { HttpError } from "../errors";
+import { redisRateLimit } from "../rate-limit";
 import {
   ensureInboxIntegrationsRunning,
   getInboxIntegrationOverview,
@@ -24,7 +25,11 @@ import { sendSignalMessage } from "../signal.service";
 
 export const inboxRouter = Router();
 
-inboxRouter.post("/conversations", async (request, response) => {
+const conversationCreateLimiter = redisRateLimit({ windowMs: 60_000, limit: 20, namespace: "conversation-create" });
+const messageSendLimiter = redisRateLimit({ windowMs: 60_000, limit: 60, namespace: "messages" });
+const topicSchema = z.string().trim().min(1).max(40).regex(/^[a-zA-Z0-9_-]+$/);
+
+inboxRouter.post("/conversations", conversationCreateLimiter, async (request, response) => {
   const user = getAuthenticatedUser(request);
   const input = z.object({
     participantIds: z.array(z.string().min(1)).min(1).max(49),
@@ -47,19 +52,6 @@ inboxRouter.post("/conversations", async (request, response) => {
     }
   });
   if (blocks.length) throw new HttpError(403, "Conversation cannot be created with a blocked account");
-  const acceptedContacts = await prisma.follow.findMany({
-    where: {
-      status: FollowStatus.ACCEPTED,
-      OR: [
-        { followerId: user.id, followingId: { in: participantIds.filter((id) => id !== user.id) } },
-        { followerId: { in: participantIds.filter((id) => id !== user.id) }, followingId: user.id }
-      ]
-    }
-  });
-  const connectedUserIds = new Set(acceptedContacts.flatMap((follow) => [follow.followerId, follow.followingId]));
-  if (participantIds.some((id) => id !== user.id && !connectedUserIds.has(id))) {
-    throw new HttpError(403, "Follow or be followed by each participant before starting a conversation");
-  }
   if (participantIds.length === 2) {
     const directParticipantId = participantIds.find((id) => id !== user.id);
     if (!directParticipantId) throw new HttpError(400, "A direct conversation needs another participant");
@@ -72,16 +64,72 @@ inboxRouter.post("/conversations", async (request, response) => {
       include: inboxConversationInclude()
     });
     if (existing) {
+      if (existing.requestState === RequestState.BLOCKED) throw new HttpError(403, "This conversation is unavailable");
+      if (existing.requestState === RequestState.PENDING && existing.createdById === directParticipantId) {
+        // Replying to a pending request by starting the chat accepts it.
+        const accepted = await prisma.conversation.update({
+          where: { id: existing.id },
+          data: { requestState: RequestState.ACCEPTED },
+          include: inboxConversationInclude()
+        });
+        const dto = toInboxConversationDto(accepted, 0);
+        for (const memberId of participantIds) emitToRoom(userRoom(memberId), "conversation:accepted", dto);
+        response.json({ conversation: dto });
+        return;
+      }
       response.json({ conversation: toInboxConversationDto(existing, 0) });
       return;
     }
+    // Anti-spam firewall: a direct chat with someone who is neither following
+    // nor followed lands in their Requests tab instead of their main inbox.
+    const connected = await prisma.follow.findFirst({
+      where: {
+        status: FollowStatus.ACCEPTED,
+        OR: [
+          { followerId: user.id, followingId: directParticipantId },
+          { followerId: directParticipantId, followingId: user.id }
+        ]
+      },
+      select: { id: true }
+    });
+    const created = await prisma.conversation.create({
+      data: {
+        kind: ConversationKind.DIRECT,
+        createdById: user.id,
+        title: null,
+        vanishMode: input.vanishMode,
+        requestState: connected ? RequestState.ACCEPTED : RequestState.PENDING,
+        members: { create: participantIds.map((userId) => ({ userId })) }
+      },
+      include: inboxConversationInclude()
+    });
+    const dto = toInboxConversationDto(created, 0);
+    for (const memberId of participantIds) emitToRoom(userRoom(memberId), "conversation:new", dto);
+    response.status(201).json({ conversation: dto });
+    return;
+  }
+
+  // Group chats still require an existing connection with every participant.
+  const acceptedContacts = await prisma.follow.findMany({
+    where: {
+      status: FollowStatus.ACCEPTED,
+      OR: [
+        { followerId: user.id, followingId: { in: participantIds.filter((id) => id !== user.id) } },
+        { followerId: { in: participantIds.filter((id) => id !== user.id) }, followingId: user.id }
+      ]
+    }
+  });
+  const connectedUserIds = new Set(acceptedContacts.flatMap((follow) => [follow.followerId, follow.followingId]));
+  if (participantIds.some((id) => id !== user.id && !connectedUserIds.has(id))) {
+    throw new HttpError(403, "Follow or be followed by each participant before starting a group conversation");
   }
   const created = await prisma.conversation.create({
     data: {
-      kind: participantIds.length === 2 ? ConversationKind.DIRECT : ConversationKind.GROUP,
+      kind: ConversationKind.GROUP,
       createdById: user.id,
       title: input.title ?? null,
       vanishMode: input.vanishMode,
+      requestState: RequestState.ACCEPTED,
       members: { create: participantIds.map((userId) => ({ userId })) }
     },
     include: inboxConversationInclude()
@@ -91,10 +139,51 @@ inboxRouter.post("/conversations", async (request, response) => {
   response.status(201).json({ conversation: dto });
 });
 
+inboxRouter.post("/conversations/:conversationId/accept", async (request, response) => {
+  const user = getAuthenticatedUser(request);
+  const { conversationId } = z.object({ conversationId: z.string() }).parse(request.params);
+  const [member, conversation] = await Promise.all([
+    prisma.conversationMember.findUnique({ where: { conversationId_userId: { conversationId, userId: user.id } }, select: { userId: true } }),
+    prisma.conversation.findUnique({ where: { id: conversationId }, select: { id: true, requestState: true, createdById: true } })
+  ]);
+  if (!member || !conversation || conversation.requestState === RequestState.BLOCKED) throw new HttpError(404, "Conversation not found");
+  if (conversation.createdById === user.id) throw new HttpError(400, "Only the recipient can accept a message request");
+  if (conversation.requestState !== RequestState.PENDING) throw new HttpError(409, "This message request is no longer pending");
+  const updated = await prisma.conversation.update({
+    where: { id: conversationId },
+    data: { requestState: RequestState.ACCEPTED },
+    include: inboxConversationInclude()
+  });
+  const dto = toInboxConversationDto(updated, 0);
+  emitToRoom(userRoom(conversation.createdById), "conversation:accepted", dto);
+  response.json({ conversation: dto });
+});
+
+inboxRouter.post("/conversations/:conversationId/block", async (request, response) => {
+  const user = getAuthenticatedUser(request);
+  const { conversationId } = z.object({ conversationId: z.string() }).parse(request.params);
+  const [member, conversation] = await Promise.all([
+    prisma.conversationMember.findUnique({ where: { conversationId_userId: { conversationId, userId: user.id } }, select: { userId: true } }),
+    prisma.conversation.findUnique({ where: { id: conversationId }, select: { id: true, kind: true, requestState: true, createdById: true } })
+  ]);
+  if (!member || !conversation || conversation.requestState === RequestState.BLOCKED) throw new HttpError(404, "Conversation not found");
+  if (conversation.createdById === user.id) throw new HttpError(400, "You cannot block yourself from this conversation");
+  if (conversation.kind !== ConversationKind.DIRECT) throw new HttpError(400, "Leave group conversations instead of blocking them");
+  await prisma.$transaction([
+    prisma.conversation.update({ where: { id: conversationId }, data: { requestState: RequestState.BLOCKED } }),
+    prisma.userBlock.upsert({
+      where: { blockerId_blockedId: { blockerId: user.id, blockedId: conversation.createdById } },
+      create: { blockerId: user.id, blockedId: conversation.createdById },
+      update: {}
+    })
+  ]);
+  response.json({ blocked: true });
+});
+
 inboxRouter.get("/conversations", async (request, response) => {
   const user = getAuthenticatedUser(request);
   const conversations = await prisma.conversation.findMany({
-    where: { members: { some: { userId: user.id } } },
+    where: { members: { some: { userId: user.id } }, requestState: { not: RequestState.BLOCKED } },
     orderBy: [{ updatedAt: "desc" }, { id: "desc" }],
     take: 50,
     include: inboxConversationInclude(new Date())
@@ -124,7 +213,8 @@ inboxRouter.get("/conversations/:conversationId/messages", async (request, respo
     where: { conversationId_userId: { conversationId, userId: user.id } },
     select: { conversationId: true }
   });
-  if (!member) throw new HttpError(404, "Conversation not found");
+  const conversation = await prisma.conversation.findUnique({ where: { id: conversationId }, select: { requestState: true } });
+  if (!member || !conversation || conversation.requestState === RequestState.BLOCKED) throw new HttpError(404, "Conversation not found");
   const messages = await prisma.message.findMany({
     where: {
       conversationId,
@@ -149,17 +239,24 @@ inboxRouter.get("/conversations/:conversationId/messages", async (request, respo
   });
 });
 
-inboxRouter.post("/conversations/:conversationId/messages", async (request, response) => {
+inboxRouter.post("/conversations/:conversationId/messages", messageSendLimiter, async (request, response) => {
   const user = getAuthenticatedUser(request);
   const { conversationId } = z.object({ conversationId: z.string() }).parse(request.params);
-  const input = z.object({ body: z.string().trim().min(1).max(10_000) }).parse(request.body);
+  const input = z.object({
+    body: z.string().trim().min(1).max(10_000),
+    topic: topicSchema.optional(),
+    silent: z.boolean().optional()
+  }).parse(request.body);
   const [member, conversation] = await Promise.all([
     prisma.conversationMember.findUnique({
       where: { conversationId_userId: { conversationId, userId: user.id } }
     }),
-    prisma.conversation.findUnique({ where: { id: conversationId }, select: { id: true, vanishMode: true } })
+    prisma.conversation.findUnique({
+      where: { id: conversationId },
+      select: { id: true, vanishMode: true, requestState: true, createdById: true, kind: true }
+    })
   ]);
-  if (!member || !conversation) throw new HttpError(404, "Conversation not found");
+  if (!member || !conversation || conversation.requestState === RequestState.BLOCKED) throw new HttpError(404, "Conversation not found");
 
   // Conversations mirrored from Rocket.Chat / Signal are sent through their connector,
   // which also stores the message and broadcasts `message:new` to the conversation room.
@@ -173,6 +270,9 @@ inboxRouter.post("/conversations/:conversationId/messages", async (request, resp
     response.status(201).json({ message });
     return;
   }
+  if (conversation.requestState === RequestState.PENDING && conversation.createdById !== user.id) {
+    throw new HttpError(403, "Accept this message request before replying");
+  }
 
   const created = await prisma.$transaction(async (transaction) => {
     const message = await transaction.message.create({
@@ -181,6 +281,7 @@ inboxRouter.post("/conversations/:conversationId/messages", async (request, resp
         senderId: user.id,
         body: input.body,
         kind: MessageKind.TEXT,
+        topic: conversation.kind === ConversationKind.GROUP ? input.topic ?? null : null,
         expiresAt: conversation.vanishMode ? new Date(Date.now() + 24 * 60 * 60_000) : null
       }
     });

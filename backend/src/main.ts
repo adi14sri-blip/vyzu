@@ -4,9 +4,9 @@ import { createServer } from "node:http";
 import helmet from "helmet";
 import { Server } from "socket.io";
 import { createAdapter } from "@socket.io/redis-adapter";
-import { config } from "./config";
+import { config, isAllowedOrigin } from "./config";
 import { prisma } from "./db";
-import { errorHandler } from "./errors";
+import { errorHandler, HttpError } from "./errors";
 import { redis } from "./redis";
 import { registerRealtime } from "./realtime";
 import { setRealtimeServer } from "./realtime-bus";
@@ -21,11 +21,16 @@ async function main() {
   await redis.connect();
   await redis.ping();
 
+  const corsOrigin = (origin: string | undefined, callback: (error: Error | null, allow?: boolean) => void) => {
+    if (isAllowedOrigin(origin)) callback(null, true);
+    else callback(new HttpError(403, "Origin not allowed"));
+  };
+
   const app = express();
   app.disable("x-powered-by");
   app.set("json replacer", (_key: string, value: unknown) => typeof value === "bigint" ? value.toString() : value);
   app.use(helmet());
-  app.use(cors({ origin: config.WEB_ORIGIN, credentials: true }));
+  app.use(cors({ origin: corsOrigin, credentials: true }));
   app.use(express.json({ limit: "1mb" }));
   app.get("/", (_request, response) => {
     response.json({
@@ -44,7 +49,7 @@ async function main() {
 
   const httpServer = createServer(app);
   const io = new Server(httpServer, {
-    cors: { origin: config.WEB_ORIGIN, credentials: true },
+    cors: { origin: corsOrigin, credentials: true },
     maxHttpBufferSize: 1_000_000
   });
   const pubClient = redis.duplicate();

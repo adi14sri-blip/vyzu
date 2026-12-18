@@ -1,7 +1,7 @@
 import { z, ZodError } from "zod";
 import type { Server, Socket } from "socket.io";
 import jwt from "jsonwebtoken";
-import { LiveRoomStatus, MessageKind } from "@prisma/client";
+import { ConversationKind, LiveRoomStatus, MessageKind, RequestState } from "@prisma/client";
 import type { User } from "@prisma/client";
 import { config } from "./config";
 import { prisma } from "./db";
@@ -118,7 +118,9 @@ export function registerRealtime(io: Server) {
         const input = z.object({
           conversationId: z.string().min(1),
           body: z.string().trim().min(1).max(10_000),
-          kind: z.literal(MessageKind.TEXT).default(MessageKind.TEXT)
+          kind: z.literal(MessageKind.TEXT).default(MessageKind.TEXT),
+          topic: z.string().trim().min(1).max(40).regex(/^[a-zA-Z0-9_-]+$/).optional(),
+          silent: z.boolean().optional()
         }).parse(payload);
         if (input.conversationId.startsWith("rc_") || input.conversationId.startsWith("sig_")) {
           throw new ClientEventError("Send connected-account messages through the inbox API");
@@ -129,16 +131,20 @@ export function registerRealtime(io: Server) {
           }),
           prisma.conversation.findUnique({
             where: { id: input.conversationId },
-            select: { id: true, vanishMode: true }
+            select: { id: true, vanishMode: true, requestState: true, createdById: true, kind: true }
           })
         ]);
-        if (!membership || !conversation) throw new ClientEventError("Not a conversation member");
+        if (!membership || !conversation || conversation.requestState === RequestState.BLOCKED) throw new ClientEventError("Not a conversation member");
+        if (conversation.requestState === RequestState.PENDING && conversation.createdById !== socket.data.user.id) {
+          throw new ClientEventError("Accept this message request before replying");
+        }
         const created = await prisma.message.create({
           data: {
             conversationId: conversation.id,
             senderId: socket.data.user.id,
             body: input.body,
             kind: input.kind,
+            topic: conversation.kind === ConversationKind.GROUP ? input.topic ?? null : null,
             expiresAt: conversation.vanishMode ? new Date(Date.now() + 24 * 60 * 60_000) : null
           }
         });

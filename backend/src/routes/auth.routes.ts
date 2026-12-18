@@ -11,6 +11,8 @@ import { redis } from "../redis";
 
 export const authRouter = Router();
 authRouter.use(redisRateLimit({ windowMs: 60_000, limit: 30, namespace: "auth" }));
+// Tighter budget for credential attempts: 20 tries per IP every 10 minutes.
+const credentialLimiter = redisRateLimit({ windowMs: 10 * 60_000, limit: 20, namespace: "auth-credentials" });
 
 const signupSchema = z.object({
   username: z.string().trim().min(3).max(30).regex(/^[a-zA-Z0-9._]+$/),
@@ -139,7 +141,7 @@ authRouter.post("/otp/email/verify", async (request, response) => {
   response.json({ user, ...await createSession(user) });
 });
 
-authRouter.post("/signup", async (request, response) => {
+authRouter.post("/signup", credentialLimiter, async (request, response) => {
   const input = signupSchema.parse(request.body);
   const user = await prisma.$transaction(async (transaction) => {
     const account = await transaction.user.create({
@@ -163,7 +165,7 @@ authRouter.post("/signup", async (request, response) => {
   response.status(201).json({ user, ...await createSession(user) });
 });
 
-authRouter.post("/signin", async (request, response) => {
+authRouter.post("/signin", credentialLimiter, async (request, response) => {
   const input = signinSchema.parse(request.body);
   const identity = await prisma.authIdentity.findFirst({
     where: { provider: AuthProvider.EMAIL, providerSubject: input.email },
@@ -202,8 +204,31 @@ authRouter.get("/me", authenticate, async (request, response) => {
       isPrivate: true,
       isVerified: true,
       isCreator: true,
+      e2eePublicKey: true,
       createdAt: true
     }
   });
   response.json({ user: profile });
+});
+
+const e2eePublicKeySchema = z.object({
+  kty: z.literal("EC"),
+  crv: z.literal("P-256"),
+  x: z.string().min(20).max(200),
+  y: z.string().min(20).max(200)
+});
+
+/**
+ * Publishes the public half of a client-generated ECDH P-256 identity key.
+ * Private keys never reach the server; message bodies are encrypted with
+ * AES-GCM in the browser before upload.
+ */
+authRouter.put("/me/e2ee-key", authenticate, async (request, response) => {
+  const user = getAuthenticatedUser(request);
+  const publicKey = e2eePublicKeySchema.parse(request.body);
+  await prisma.user.update({
+    where: { id: user.id },
+    data: { e2eePublicKey: publicKey }
+  });
+  response.json({ ok: true, publicKey });
 });
