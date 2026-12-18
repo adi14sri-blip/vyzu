@@ -1,0 +1,30 @@
+import { Router } from "express";
+import { authenticate } from "../auth";
+import { authRouter } from "./auth.routes";
+import { feedRouter } from "./feed.routes";
+import { mediaPublicRouter, mediaRouter, mediaStreamRouter } from "./media.routes";
+import { postsRouter } from "./posts.routes";
+import { usersRouter } from "./users.routes";
+import { hubRouter } from "./hub.routes";
+import { inboxRouter } from "./inbox.routes";
+import { liveRouter } from "./live.routes";
+import { notificationsRouter } from "./notifications.routes";
+import { publicReelsRouter, reelsRouter, reelMediaProxyRouter } from "./reels.routes";
+
+export const apiRouter = Router();
+
+apiRouter.get("/health", (_request, response) => response.json({ status: "ok" }));
+apiRouter.use("/auth", authRouter);
+apiRouter.use("/feed", authenticate, feedRouter);
+apiRouter.use("/posts", authenticate, postsRouter);
+apiRouter.use("/media", mediaStreamRouter);
+apiRouter.use("/media", mediaPublicRouter);
+apiRouter.use("/media", authenticate, mediaRouter);
+apiRouter.use("/users", authenticate, usersRouter);
+apiRouter.use("/hub", authenticate, hubRouter);
+apiRouter.use("/inbox", authenticate, inboxRouter);
+apiRouter.use("/live", authenticate, liveRouter);
+apiRouter.use("/notifications", authenticate, notificationsRouter);
+apiRouter.use("/reels/media", reelMediaProxyRouter);
+apiRouter.use("/reels", publicReelsRouter);
+apiRouter.use("/reels", authenticate, reelsRouter);

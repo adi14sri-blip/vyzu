@@ -1,0 +1,684 @@
+import AsyncStorage from "@react-native-async-storage/async-storage";
+import * as SecureStore from "expo-secure-store";
+import { Platform } from "react-native";
+
+const API_URL = (process.env.EXPO_PUBLIC_API_URL ?? "http://localhost:4100/v1").replace(/\/+$/, "");
+const API_TIMEOUT_MS = 20_000;
+const MEDIA_UPLOAD_TIMEOUT_MS = 120_000;
+const REQUEST_TIMEOUT_MESSAGE = "Vyzu took too long to respond. Check your connection and try again.";
+const ACCESS_TOKEN_KEY = "vyzu.access-token";
+const REFRESH_TOKEN_KEY = "vyzu.refresh-token";
+const GUEST_REEL_ID_KEY = "vyzu.guest-reel-id";
+let accessToken: string | null = null;
+let refreshToken: string | null = null;
+let guestReelId: string | null = null;
+
+export interface UserProfile {
+  id: string;
+  username: string;
+  displayName: string;
+  bio?: string | null;
+}
+
+export interface AuthResult {
+  user: UserProfile;
+  accessToken: string;
+  refreshToken: string;
+}
+
+export interface FeedPost {
+  id: string;
+  kind?: string;
+  caption?: string | null;
+  author: {
+    id: string;
+    username: string;
+    displayName: string;
+    isVerified?: boolean;
+    avatar?: unknown;
+  };
+  _count?: {
+    reactions: number;
+    comments: number;
+    reposts?: number;
+  };
+  createdAt: string;
+  media?: Array<{
+    mediaAsset: {
+      id: string;
+      kind: string;
+      status: string;
+    };
+  }>;
+}
+
+export type InboxSource = "vyzu" | "rocketchat" | "signal";
+
+export interface InboxContact {
+  id: string;
+  username: string;
+  displayName: string;
+  avatarUrl?: string | null;
+}
+
+export interface InboxMessage {
+  id: string;
+  conversationId?: string;
+  senderId: string;
+  body: string | null;
+  createdAt: string;
+  kind: string;
+  source?: InboxSource;
+  expiresAt?: string | null;
+  sender?: InboxContact;
+  reactions?: Array<{ userId: string; emoji: string }>;
+  media?: Array<{ mediaAsset: { id: string; kind: string; status: string } }>;
+}
+
+export interface ConversationSummary {
+  id: string;
+  title: string | null;
+  kind: "DIRECT" | "GROUP";
+  source?: InboxSource;
+  vanishMode?: boolean;
+  unreadCount?: number;
+  createdAt?: string;
+  updatedAt?: string;
+  members: Array<{
+    userId: string;
+    lastReadAt?: string | null;
+    joinedAt?: string;
+    user: UserProfile & { avatar?: unknown; avatarUrl?: string | null };
+  }>;
+  messages: InboxMessage[];
+}
+
+export interface InboxIntegrationStatus {
+  id: "rocketchat" | "signal";
+  label: string;
+  enabled: boolean;
+  configured: boolean;
+  status: "disabled" | "misconfigured" | "connecting" | "connected" | "error" | "syncing";
+  url: string | null;
+  lastSyncAt: string | null;
+  lastError: string | null;
+  authMethod?: "personal-access-token" | "password" | null;
+  number?: string | null;
+  mode?: string | null;
+  rooms?: number;
+  messages: number;
+  syncIntervalMs: number;
+  listening?: boolean;
+}
+
+export interface InboxIntegrationOverview {
+  owner: { id: string; username: string } | null;
+  viewerIsOwner: boolean;
+  rocketchat: InboxIntegrationStatus;
+  signal: InboxIntegrationStatus;
+}
+
+export interface InboxSyncResult {
+  overview: InboxIntegrationOverview;
+  rocketchat: { ok: boolean; rooms?: number; newMessages?: number; newConversations?: number; error?: string } | null;
+  signal: { ok: boolean; error?: string } | null;
+}
+
+export interface InboxNote {
+  id: string;
+  body: string;
+  musicId?: string | null;
+  createdAt: string;
+  expiresAt: string;
+  user: { id: string; username: string; displayName: string; avatar?: unknown };
+}
+
+export interface RocketChatPersonalToken {
+  token: string;
+  userId: string;
+  username: string | null;
+  tokenName: string;
+  env: { ROCKETCHAT_AUTH_TOKEN: string; ROCKETCHAT_USER_ID: string };
+  persisted: boolean;
+  envPath: string | null;
+  restartRequired: boolean;
+}
+
+export interface RocketChatVerification {
+  ok: boolean;
+  url: string | null;
+  authMethod: "token" | "password" | null;
+  username: string | null;
+  userId: string | null;
+  rooms: number | null;
+  error: string | null;
+}
+
+export interface SignalVerification {
+  ok: boolean;
+  url: string | null;
+  number: string | null;
+  mode: string | null;
+  accounts: string[];
+  accountRegistered: boolean | null;
+  groups: number | null;
+  listening: boolean;
+  error: string | null;
+}
+
+export interface InboxIntegrationVerification {
+  overview: InboxIntegrationOverview;
+  rocketchat: RocketChatVerification;
+  signal: SignalVerification;
+}
+
+export interface RocketChatAppliedCredentials {
+  ok: true;
+  username: string | null;
+  userId: string;
+  authMethod: "personal-access-token";
+  persisted: boolean;
+  envPath: string | null;
+  restartRequired: boolean;
+}
+
+export interface LiveRoomSummary {
+  id: string;
+  title: string;
+  status: "LIVE" | "SCHEDULED" | "ENDED";
+  startedAt: string | null;
+  host: UserProfile & { isVerified?: boolean; avatar?: unknown };
+  _count: { messages: number };
+}
+
+export interface LiveRoomMessage {
+  id: string;
+  roomId: string;
+  senderId: string;
+  body: string;
+  createdAt: string;
+  sender: UserProfile;
+}
+
+export interface ApiFailure {
+  message: string;
+}
+
+export class ApiError extends Error {
+  status: number;
+  code: string | null;
+  details: unknown;
+  constructor(message: string, status: number, code: string | null, details: unknown) {
+    super(message);
+    this.name = "ApiError";
+    this.status = status;
+    this.code = code;
+    this.details = details;
+  }
+}
+
+export interface GuestReelQuota {
+  limit: number;
+  watched: number;
+  remaining: number;
+  requiresSignIn: boolean;
+}
+
+export function getApiUrl() {
+  return API_URL;
+}
+
+export function getApiOrigin() {
+  return API_URL.replace(/\/v1\/?$/, "");
+}
+
+export function absoluteApiUrl(path: string) {
+  if (/^https?:\/\//i.test(path)) return path;
+  return `${getApiOrigin()}${path.startsWith("/") ? path : `/${path}`}`;
+}
+
+export interface ReelItem {
+  id: string;
+  source: "vyzu" | "pixelfed";
+  caption: string;
+  tags: string[];
+  sound: string;
+  createdAt: string;
+  shareUrl: string | null;
+  author: {
+    id: string;
+    username: string;
+    displayName: string;
+    avatarUrl: string | null;
+    isVerified: boolean;
+    following: boolean;
+    isSelf: boolean;
+  };
+  video: {
+    assetId: string;
+    playbackUrl: string | null;
+    previewUrl: string | null;
+    width: number | null;
+    height: number | null;
+  };
+  likes: number;
+  comments: number;
+  views: number;
+  liked: boolean;
+  saved: boolean;
+  following: boolean;
+}
+
+export interface ReelComment {
+  id: string;
+  postId: string;
+  parentId: string | null;
+  body: string;
+  createdAt: string;
+  author: {
+    id: string;
+    username: string;
+    displayName: string;
+  };
+}
+
+export interface ReelsFeedResult {
+  items: ReelItem[];
+  total: number;
+  topics: string[];
+  guest?: GuestReelQuota;
+}
+
+/**
+ * Stable anonymous id used to enforce the guest Reels preview limit (20
+ * distinct reels) server-side. Persisted locally across visits.
+ */
+export async function getGuestReelId() {
+  if (guestReelId) return guestReelId;
+  try {
+    const stored = await AsyncStorage.getItem(GUEST_REEL_ID_KEY);
+    if (stored && /^[A-Za-z0-9_-]{8,64}$/.test(stored)) {
+      guestReelId = stored;
+      return stored;
+    }
+  } catch {
+    // Storage can be unavailable (private mode / SSR); fall back to an in-memory id.
+  }
+  const generated = `g_${Date.now().toString(36)}${Math.random().toString(36).slice(2, 12)}${Math.random().toString(36).slice(2, 8)}`.slice(0, 48);
+  guestReelId = generated;
+  try {
+    await AsyncStorage.setItem(GUEST_REEL_ID_KEY, generated);
+  } catch {
+    // Ignore storage failures; the id still persists for this app session.
+  }
+  return generated;
+}
+
+export async function fetchReels(topic?: string, guestId?: string) {
+  const query = topic ? `?topic=${encodeURIComponent(topic)}` : "";
+  const headers: Record<string, string> = guestId ? { "x-guest-id": guestId } : {};
+  return request<ReelsFeedResult>(`/reels${query}`, { headers });
+}
+
+export async function fetchReelComments(postId: string) {
+  return request<{ items: ReelComment[] }>(`/reels/${encodeURIComponent(postId)}/comments`);
+}
+
+export async function saveReel(postId: string) {
+  return request<{ saved: boolean }>(`/reels/${encodeURIComponent(postId)}/save`, { method: "POST" });
+}
+
+export async function unsaveReel(postId: string) {
+  return request<{ saved: boolean }>(`/reels/${encodeURIComponent(postId)}/save`, { method: "DELETE" });
+}
+
+export async function recordReelView(postId: string, guestId?: string) {
+  const headers: Record<string, string> = guestId ? { "x-guest-id": guestId } : {};
+  return request<{ views: number; guest?: GuestReelQuota }>(`/reels/${encodeURIComponent(postId)}/view`, { method: "POST", headers });
+}
+
+export async function followUser(userId: string) {
+  return request<{ status: string }>(`/users/${encodeURIComponent(userId)}/follow`, {
+    method: "POST",
+    body: JSON.stringify({})
+  });
+}
+
+export async function unfollowUser(userId: string) {
+  return request(`/users/${encodeURIComponent(userId)}/follow`, { method: "DELETE" });
+}
+
+async function fetchWithTimeout(
+  input: RequestInfo | URL,
+  init: RequestInit = {},
+  timeoutMs = API_TIMEOUT_MS
+) {
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    return await fetch(input, { ...init, signal: controller.signal });
+  } catch (error) {
+    if (controller.signal.aborted) throw new Error(REQUEST_TIMEOUT_MESSAGE);
+    throw error;
+  } finally {
+    clearTimeout(timeout);
+  }
+}
+
+export async function restoreTokens() {
+  if (Platform.OS === "web") return;
+  [accessToken, refreshToken] = await Promise.all([
+    SecureStore.getItemAsync(ACCESS_TOKEN_KEY),
+    SecureStore.getItemAsync(REFRESH_TOKEN_KEY)
+  ]);
+}
+
+export async function storeTokens(auth: Pick<AuthResult, "accessToken" | "refreshToken">) {
+  accessToken = auth.accessToken;
+  refreshToken = auth.refreshToken;
+  if (Platform.OS !== "web") {
+    await Promise.all([
+      SecureStore.setItemAsync(ACCESS_TOKEN_KEY, auth.accessToken),
+      SecureStore.setItemAsync(REFRESH_TOKEN_KEY, auth.refreshToken)
+    ]);
+  }
+}
+
+export async function clearTokens() {
+  accessToken = null;
+  refreshToken = null;
+  if (Platform.OS !== "web") {
+    await Promise.all([
+      SecureStore.deleteItemAsync(ACCESS_TOKEN_KEY),
+      SecureStore.deleteItemAsync(REFRESH_TOKEN_KEY)
+    ]);
+  }
+}
+
+async function request<T>(path: string, init: RequestInit = {}, allowRefresh = true): Promise<T> {
+  const headers = new Headers(init.headers);
+  if (init.body && !headers.has("content-type")) headers.set("content-type", "application/json");
+  if (accessToken) headers.set("authorization", `Bearer ${accessToken}`);
+  let response: Response;
+  try {
+    response = await fetchWithTimeout(`${API_URL}${path}`, { ...init, headers });
+  } catch (error) {
+    if (error instanceof Error && error.message === REQUEST_TIMEOUT_MESSAGE) throw error;
+    throw new Error(`Can’t reach the Vyzu API at ${API_URL}. Start the API and check EXPO_PUBLIC_API_URL.`);
+  }
+  if (response.status === 401 && allowRefresh && refreshToken && path !== "/auth/refresh") {
+    const refreshed = await request<{ accessToken: string; refreshToken: string }>(
+      "/auth/refresh",
+      { method: "POST", body: JSON.stringify({ refreshToken }) },
+      false
+    );
+    await storeTokens(refreshed);
+    return request<T>(path, init, false);
+  }
+  if (!response.ok) {
+    let message = `Request failed (${response.status})`;
+    let code: string | null = null;
+    let details: unknown = null;
+    try {
+      const body = await response.json() as { error?: string; message?: string; code?: string };
+      message = body.error ?? body.message ?? message;
+      code = typeof body.code === "string" ? body.code : null;
+      details = body;
+    } catch {
+      message = response.statusText || message;
+    }
+    throw new ApiError(message, response.status, code, details);
+  }
+  if (response.status === 204) return undefined as T;
+  return response.json() as Promise<T>;
+}
+
+export async function signIn(email: string, password: string) {
+  return request<AuthResult>("/auth/signin", {
+    method: "POST",
+    body: JSON.stringify({ email, password })
+  }, false);
+}
+
+export async function signUp(input: { username: string; displayName: string; email: string; password: string }) {
+  return request<AuthResult>("/auth/signup", {
+    method: "POST",
+    body: JSON.stringify(input)
+  }, false);
+}
+
+export async function fetchFeed() {
+  return request<{ items: FeedPost[]; nextCursor: string | null }>("/feed");
+}
+
+export async function fetchMe() {
+  return request<{ user: UserProfile }>("/auth/me");
+}
+
+export interface MentionCandidate {
+  id: string;
+  username: string;
+  displayName: string;
+  isVerified: boolean;
+}
+
+export async function searchMentionCandidates(query: string) {
+  return request<{ items: MentionCandidate[] }>(`/users/search?q=${encodeURIComponent(query)}`);
+}
+
+export async function fetchMediaPlayback(assetId: string) {
+  return request<{ url: string }>(`/media/${encodeURIComponent(assetId)}/playback`);
+}
+
+export async function updateReaction(postId: string, type: string) {
+  return request(`/posts/${encodeURIComponent(postId)}/reaction`, {
+    method: "PUT",
+    body: JSON.stringify({ type })
+  });
+}
+
+export async function createComment(postId: string, body: string) {
+  return request(`/posts/${encodeURIComponent(postId)}/comments`, {
+    method: "POST",
+    body: JSON.stringify({ body })
+  });
+}
+
+export async function fetchConversations() {
+  return request<{ items: ConversationSummary[] }>("/inbox/conversations");
+}
+
+export async function createConversation(input: {
+  participantIds: string[];
+  title?: string;
+  vanishMode?: boolean;
+}) {
+  return request<{ conversation: ConversationSummary }>(
+    "/inbox/conversations",
+    { method: "POST", body: JSON.stringify(input) }
+  );
+}
+
+export async function fetchMessages(conversationId: string) {
+  return request<{ items: InboxMessage[] }>(
+    `/inbox/conversations/${encodeURIComponent(conversationId)}/messages`
+  );
+}
+
+export async function sendMessage(conversationId: string, body: string) {
+  return request<{ message: InboxMessage }>(
+    `/inbox/conversations/${encodeURIComponent(conversationId)}/messages`,
+    { method: "POST", body: JSON.stringify({ body }) }
+  );
+}
+
+export async function fetchInboxIntegrations() {
+  return request<InboxIntegrationOverview>("/inbox/integrations/status");
+}
+
+export async function syncInboxIntegrations() {
+  return request<InboxSyncResult>("/inbox/integrations/sync", { method: "POST" });
+}
+
+export async function generateRocketChatPersonalToken(tokenName: string, twoFactorCode?: string, persist = true) {
+  return request<RocketChatPersonalToken>("/inbox/integrations/rocketchat/personal-token", {
+    method: "POST",
+    body: JSON.stringify({
+      tokenName,
+      persist,
+      ...(twoFactorCode?.trim() ? { twoFactorCode: twoFactorCode.trim() } : {})
+    })
+  });
+}
+
+export async function verifyInboxIntegrations() {
+  return request<InboxIntegrationVerification>("/inbox/integrations/verify", { method: "POST", body: JSON.stringify({}) });
+}
+
+export async function applyRocketChatToken(authToken: string, userId: string, persist = true) {
+  return request<RocketChatAppliedCredentials>("/inbox/integrations/rocketchat/apply-token", {
+    method: "POST",
+    body: JSON.stringify({ authToken, userId, persist })
+  });
+}
+
+export async function fetchNotes() {
+  return request<{ items: InboxNote[] }>("/inbox/notes");
+}
+
+export async function fetchLiveRooms() {
+  return request<{ items: LiveRoomSummary[] }>("/live");
+}
+
+export async function createLiveRoom(title: string) {
+  return request<{ room: LiveRoomSummary }>("/live", {
+    method: "POST",
+    body: JSON.stringify({ title })
+  });
+}
+
+export async function fetchLiveMessages(roomId: string) {
+  return request<{ items: LiveRoomMessage[] }>(`/live/${encodeURIComponent(roomId)}/messages`);
+}
+
+export async function endLiveRoom(roomId: string) {
+  return request<{ room: LiveRoomSummary }>(`/live/${encodeURIComponent(roomId)}/end`, {
+    method: "POST"
+  });
+}
+
+export async function createNote(body: string) {
+  return request("/inbox/notes", { method: "POST", body: JSON.stringify({ body }) });
+}
+
+export async function removeReaction(postId: string) {
+  return request(`/posts/${encodeURIComponent(postId)}/reaction`, { method: "DELETE" });
+}
+
+export async function createPost(input: {
+  kind: "PHOTO" | "TEXT" | "VIDEO";
+  caption: string;
+  audience: "PUBLIC" | "FOLLOWERS";
+  mediaAssetIds?: string[];
+  mentionUsernames?: string[];
+  isAiGenerated?: boolean;
+}) {
+  return request<{ post: FeedPost }>("/posts", {
+    method: "POST",
+    body: JSON.stringify(input)
+  });
+}
+
+export async function uploadPostImage(image: {
+  uri: string;
+  mimeType: string;
+  fileSize?: number;
+}, onProgress?: (message: string) => void) {
+  return uploadPostMedia(image, "IMAGE", onProgress);
+}
+
+export async function uploadPostVideo(video: {
+  uri: string;
+  mimeType: string;
+  fileSize?: number;
+}, onProgress?: (message: string) => void) {
+  return uploadPostMedia(video, "VIDEO", onProgress);
+}
+
+async function uploadPostMedia(media: {
+  uri: string;
+  mimeType: string;
+  fileSize?: number;
+}, kind: "IMAGE" | "VIDEO", onProgress?: (message: string) => void) {
+  if (!accessToken) throw new Error("Sign in to upload a post.");
+  onProgress?.(kind === "VIDEO" ? "Preparing your Reel…" : "Preparing your photo…");
+  const fileResponse = await fetchWithTimeout(media.uri);
+  if (!fileResponse.ok) throw new Error(`Could not read the selected ${kind.toLowerCase()}.`);
+  const blob = await fileResponse.blob();
+  const mimeType = media.mimeType || blob.type || (kind === "VIDEO" ? "video/mp4" : "image/jpeg");
+  const initialized = await request<{
+    asset: { id: string };
+    uploadUrl: string;
+  }>("/media/uploads", {
+    method: "POST",
+    body: JSON.stringify({
+      kind,
+      mimeType,
+      byteSize: media.fileSize ?? blob.size
+    })
+  });
+  onProgress?.(kind === "VIDEO" ? "Uploading your Reel…" : "Uploading your photo…");
+  let uploaded: Response;
+  try {
+    uploaded = await fetchWithTimeout(initialized.uploadUrl, {
+      method: "PUT",
+      headers: { "content-type": mimeType },
+      body: blob
+    }, MEDIA_UPLOAD_TIMEOUT_MS);
+  } catch (error) {
+    if (error instanceof Error && error.message === REQUEST_TIMEOUT_MESSAGE) {
+      throw new Error("Upload timed out. Check your connection or try a smaller file.");
+    }
+    throw new Error(`${kind === "VIDEO" ? "Video" : "Image"} upload did not reach object storage. You can try again.`);
+  }
+  if (!uploaded.ok) throw new Error(`${kind === "VIDEO" ? "Video" : "Image"} upload failed (${uploaded.status}).`);
+  await request(`/media/${encodeURIComponent(initialized.asset.id)}/complete`, { method: "POST" });
+  if (kind === "VIDEO") {
+    onProgress?.("Processing your Reel… This may take a few minutes.");
+    const deadline = Date.now() + 10 * 60_000;
+    while (Date.now() < deadline) {
+      await new Promise((resolve) => setTimeout(resolve, 2_000));
+      const { status } = await request<{ status: "PROCESSING" | "READY" | "FAILED" | "DELETED" }>(
+        `/media/${encodeURIComponent(initialized.asset.id)}/status`
+      );
+      if (status === "READY") return initialized.asset.id;
+      if (status === "FAILED" || status === "DELETED") throw new Error("Video processing failed. Try another video.");
+    }
+    throw new Error("Video is still processing. Please try publishing it again in a moment.");
+  }
+  return initialized.asset.id;
+}
+
+export async function fetchMyReels() {
+  return request<{ items: FeedPost[]; count: number }>("/posts/my/reels");
+}
+
+export async function signOut() {
+  const currentRefreshToken = refreshToken;
+  if (currentRefreshToken && accessToken) {
+    try {
+      await request("/auth/logout", {
+        method: "POST",
+        body: JSON.stringify({ refreshToken: currentRefreshToken })
+      }, false);
+    } finally {
+      await clearTokens();
+    }
+    return;
+  }
+  await clearTokens();
+}
+
+export function getStoredAccessToken() {
+  return accessToken;
+}

@@ -1,0 +1,47 @@
+{
+  "name": "vyzu",
+  "version": "0.1.0",
+  "private": true,
+  "license": "UNLICENSED",
+  "description": "Vyzu — private social platform monorepo (Expo frontend + Express/Prisma backend)",
+  "workspaces": [
+    "backend",
+    "frontend"
+  ],
+  "scripts": {
+    "dev": "npm run dev -w @vyzu/backend",
+    "build": "npm run build -w @vyzu/backend",
+    "start": "npm run start -w @vyzu/backend",
+    "typecheck": "npm run typecheck -w @vyzu/backend",
+    "test": "tsx --test backend/test/*.test.ts",
+    "worker:media": "npm run worker:media -w @vyzu/backend",
+    "inbox:verify": "npm run inbox:verify -w @vyzu/backend",
+    "db:generate": "prisma generate --schema backend/prisma/schema.prisma",
+    "db:validate": "prisma validate --schema backend/prisma/schema.prisma",
+    "db:migrate": "prisma migrate dev --schema backend/prisma/schema.prisma",
+    "db:deploy": "prisma migrate deploy --schema backend/prisma/schema.prisma",
+    "db:seed": "tsx backend/prisma/seed.ts",
+    "frontend:start": "npm run start -w @vyzu/frontend",
+    "frontend:web": "npm run web -w @vyzu/frontend",
+    "frontend:typecheck": "npm run typecheck -w @vyzu/frontend",
+    "frontend:export:web": "npm run export:web -w @vyzu/frontend",
+    "frontend:android": "npm run android -w @vyzu/frontend",
+    "frontend:ios": "npm run ios -w @vyzu/frontend"
+  },
+  "devDependencies": {
+    "prisma": "7.10.1",
+    "react": "19.3.0",
+    "react-dom": "19.3.0",
+    "react-native": "0.88.2",
+    "react-native-reanimated": "4.7.1",
+    "react-native-worklets": "0.13.0",
+    "tsx": "^4.20.6",
+    "typescript": "^6.0.3"
+  },
+  "overrides": {
+    "effect": "3.22.6"
+  },
+  "dependencies": {
+    "firebase": "^13.5.1"
+  }
+}

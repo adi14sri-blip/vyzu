@@ -1,0 +1,31 @@
+# Dependencies
+node_modules/
+
+# Build output
+dist/
+build/
+.expo/
+web-build/
+*.tsbuildinfo
+
+# Environment & secrets (never commit real credentials)
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+
+# Generated / local tooling
+expo-env.d.ts
+
+# Logs & coverage
+*.log
+npm-debug.log*
+logs/
+coverage/
+
+# OS & editor files
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/

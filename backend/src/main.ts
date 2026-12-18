@@ -1,0 +1,80 @@
+import cors from "cors";
+import express from "express";
+import { createServer } from "node:http";
+import helmet from "helmet";
+import { Server } from "socket.io";
+import { createAdapter } from "@socket.io/redis-adapter";
+import { config } from "./config";
+import { prisma } from "./db";
+import { errorHandler } from "./errors";
+import { redis } from "./redis";
+import { registerRealtime } from "./realtime";
+import { setRealtimeServer } from "./realtime-bus";
+import { redisRateLimit } from "./rate-limit";
+import { apiRouter } from "./routes";
+import { syncPixelfedReels } from "./pixelfed.service";
+import { startInboxIntegrations, stopInboxIntegrations } from "./inbox-integrations";
+import { mediaQueue } from "./workers/media.queue";
+
+async function main() {
+  await prisma.$connect();
+  await redis.connect();
+  await redis.ping();
+
+  const app = express();
+  app.disable("x-powered-by");
+  app.set("json replacer", (_key: string, value: unknown) => typeof value === "bigint" ? value.toString() : value);
+  app.use(helmet());
+  app.use(cors({ origin: config.WEB_ORIGIN, credentials: true }));
+  app.use(express.json({ limit: "1mb" }));
+  app.use("/v1", redisRateLimit({ windowMs: 60_000, limit: 120, namespace: "api" }));
+  app.use("/v1", apiRouter);
+  app.use("/v1", (_request, response) => response.status(404).json({ error: "Route not found" }));
+  app.use(errorHandler);
+
+  const httpServer = createServer(app);
+  const io = new Server(httpServer, {
+    cors: { origin: config.WEB_ORIGIN, credentials: true },
+    maxHttpBufferSize: 1_000_000
+  });
+  const pubClient = redis.duplicate();
+  const subClient = redis.duplicate();
+  await Promise.all([pubClient.connect(), subClient.connect()]);
+  io.adapter(createAdapter(pubClient, subClient));
+  registerRealtime(io);
+  setRealtimeServer(io);
+
+  await new Promise<void>((resolve, reject) => {
+    httpServer.once("error", reject);
+    httpServer.listen(config.PORT, () => {
+      httpServer.off("error", reject);
+      resolve();
+    });
+  });
+  console.info(`Vyzu API listening on http://localhost:${config.PORT}/v1`);
+  void syncPixelfedReels().catch((error: unknown) => {
+    console.error("Initial Pixelfed sync failed:", error instanceof Error ? error.message : error);
+  });
+  startInboxIntegrations();
+
+  const shutdown = async () => {
+    console.info("Shutting down Vyzu API");
+    stopInboxIntegrations();
+    await new Promise<void>((resolve) => io.close(() => resolve()));
+    await Promise.allSettled([
+      pubClient.quit(),
+      subClient.quit(),
+      redis.quit(),
+      mediaQueue.close(),
+      prisma.$disconnect()
+    ]);
+  };
+  process.once("SIGINT", () => { void shutdown(); });
+  process.once("SIGTERM", () => { void shutdown(); });
+}
+
+main().catch(async (error: unknown) => {
+  console.error("API startup failed:", error);
+  await Promise.allSettled([prisma.$disconnect(), redis.quit()]);
+  process.exitCode = 1;
+});

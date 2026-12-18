@@ -1,0 +1,979 @@
+import { useCallback, useEffect, useRef, useState } from "react";
+import {
+  ActivityIndicator,
+  Image,
+  Platform,
+  Pressable,
+  Share,
+  StyleSheet,
+  Text,
+  TextInput,
+  View,
+  useWindowDimensions
+} from "react-native";
+import { Ionicons } from "@expo/vector-icons";
+import { LinearGradient } from "expo-linear-gradient";
+import { Gesture, GestureDetector } from "react-native-gesture-handler";
+import Animated, {
+  FadeIn,
+  FadeInUp,
+  FadeOutUp,
+  useAnimatedStyle,
+  useSharedValue,
+  withSequence,
+  withSpring,
+  withTiming
+} from "react-native-reanimated";
+import { io, type Socket } from "socket.io-client";
+import { AppButton, Avatar, GlassSurface, Pill } from "../components/Primitives";
+import { LiveRoomsSheet } from "./LiveRoomsSheet";
+import { ReelCommentsSheet, paletteFor } from "./ReelCommentsSheet";
+import { ReelPlayer } from "./ReelPlayer";
+import { MotionSystem } from "../motion/MotionSystem";
+import {
+  ApiError,
+  createComment,
+  fetchReelComments,
+  fetchReels,
+  followUser,
+  getApiOrigin,
+  getGuestReelId,
+  getStoredAccessToken,
+  recordReelView,
+  removeReaction,
+  saveReel,
+  unfollowUser,
+  unsaveReel,
+  updateReaction,
+  type GuestReelQuota,
+  type ReelComment,
+  type ReelItem,
+  type UserProfile
+} from "../services/api";
+import { colors } from "../theme/tokens";
+
+const PRESET_TOPICS = ["Reels", "Video", "Dance", "Music", "Animation", "Cats", "Food", "Art", "Film"];
+const QUICK_REACTIONS = ["❤️", "😂", "🔥", "👏", "✨", "😍"];
+
+type ReelAck = { ok: boolean; error?: string; viewerCount?: number; comment?: ReelComment };
+type ReelReactionEvent = { postId: string; userId: string; username: string; emoji: string; createdAt: string };
+type FloatingReaction = { id: string; emoji: string; left: number };
+
+function formatCount(value: number) {
+  if (value >= 1_000_000) return `${(value / 1_000_000).toFixed(value >= 10_000_000 ? 0 : 1)}M`;
+  if (value >= 1_000) return `${(value / 1_000).toFixed(value >= 10_000 ? 0 : 1)}K`;
+  return String(value);
+}
+
+export function ReelsScreen({
+  onNotice,
+  authenticated,
+  user,
+  onSignIn,
+  onCreateReel,
+  onReelsCountChange
+}: {
+  onNotice: (message: string) => void;
+  authenticated: boolean;
+  user: UserProfile | null;
+  onSignIn: () => void;
+  onCreateReel: () => void;
+  onReelsCountChange: (count: number) => void;
+}) {
+  const [reels, setReels] = useState<ReelItem[]>([]);
+  const [serverTopics, setServerTopics] = useState<string[]>([]);
+  const [topic, setTopic] = useState<string | null>(null);
+  const [loading, setLoading] = useState(false);
+  const [loaded, setLoaded] = useState(false);
+  const [error, setError] = useState("");
+  const [refreshKey, setRefreshKey] = useState(0);
+  const [index, setIndex] = useState(0);
+  const [paused, setPaused] = useState(false);
+  const [speed, setSpeed] = useState(1);
+  const [muted, setMuted] = useState(Platform.OS === "web");
+  const [progress, setProgress] = useState(0);
+  const [clearMode, setClearMode] = useState(false);
+  const [autoScroll, setAutoScroll] = useState(false);
+  const [showTuner, setShowTuner] = useState(false);
+  const [liveVisible, setLiveVisible] = useState(false);
+  const [chatOpen, setChatOpen] = useState(false);
+  const [chatDraft, setChatDraft] = useState("");
+  const [liveComments, setLiveComments] = useState<ReelComment[]>([]);
+  const [floating, setFloating] = useState<FloatingReaction[]>([]);
+  const [viewerCount, setViewerCount] = useState(0);
+  const [someoneTyping, setSomeoneTyping] = useState(false);
+  const [socketReady, setSocketReady] = useState(false);
+  const [commentsPost, setCommentsPost] = useState<ReelItem | null>(null);
+  const [comments, setComments] = useState<ReelComment[]>([]);
+  const [commentsLoading, setCommentsLoading] = useState(false);
+  const [commentsDraft, setCommentsDraft] = useState("");
+  const [commentBusy, setCommentBusy] = useState(false);
+  const [guestQuota, setGuestQuota] = useState<GuestReelQuota | null>(null);
+  const [guestBlocked, setGuestBlocked] = useState(false);
+
+  const heartScale = useSharedValue(0);
+  const socketRef = useRef<Socket | null>(null);
+  const activeReelIdRef = useRef<string | null>(null);
+  const commentsPostIdRef = useRef<string | null>(null);
+  const seenCommentIdsRef = useRef<Set<string>>(new Set());
+  const overlayTimersRef = useRef<Set<ReturnType<typeof setTimeout>>>(new Set());
+  const viewedRef = useRef<Set<string>>(new Set());
+  const typingClearRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const typingEmitRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const localTypingReelRef = useRef<string | null>(null);
+  const { height } = useWindowDimensions();
+  const reel = reels[index] ?? null;
+  const ownReels = reels.filter((item) => item.author.isSelf).length;
+
+  const scheduleOverlay = useCallback((callback: () => void, delay: number) => {
+    const timer = setTimeout(() => {
+      overlayTimersRef.current.delete(timer);
+      callback();
+    }, delay);
+    overlayTimersRef.current.add(timer);
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      for (const timer of overlayTimersRef.current) clearTimeout(timer);
+      overlayTimersRef.current.clear();
+      if (typingClearRef.current) clearTimeout(typingClearRef.current);
+      if (typingEmitRef.current) clearTimeout(typingEmitRef.current);
+    };
+  }, []);
+
+  const registerIncomingComment = useCallback((comment: ReelComment) => {
+    if (seenCommentIdsRef.current.has(comment.id)) return;
+    seenCommentIdsRef.current.add(comment.id);
+    setReels((current) => current.map((item) => item.id === comment.postId
+      ? { ...item, comments: item.comments + 1 }
+      : item));
+    if (activeReelIdRef.current === comment.postId) {
+      setLiveComments((current) => [...current.slice(-4), comment]);
+      scheduleOverlay(() => {
+        setLiveComments((current) => current.filter((item) => item.id !== comment.id));
+      }, 7000);
+    }
+    if (commentsPostIdRef.current === comment.postId) {
+      setComments((current) => current.some((item) => item.id === comment.id) ? current : [...current, comment]);
+    }
+  }, [scheduleOverlay]);
+
+  const pushFloating = useCallback((emoji: string) => {
+    const entry: FloatingReaction = {
+      id: `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+      emoji,
+      left: 10 + Math.random() * 64
+    };
+    setFloating((current) => [...current.slice(-8), entry]);
+    scheduleOverlay(() => {
+      setFloating((current) => current.filter((item) => item.id !== entry.id));
+    }, 2200);
+  }, [scheduleOverlay]);
+
+  useEffect(() => {
+    let active = true;
+    setLoading(true);
+    setError("");
+    setIndex(0);
+    setGuestBlocked(false);
+    const load = async () => {
+      if (authenticated) {
+        setGuestQuota(null);
+        return fetchReels(topic ?? undefined);
+      }
+      const guestId = await getGuestReelId();
+      return fetchReels(topic ?? undefined, guestId);
+    };
+    void load()
+      .then(({ items, topics: fetchedTopics, guest }) => {
+        if (!active) return;
+        setReels(items);
+        setServerTopics(fetchedTopics);
+        if (!authenticated) {
+          const quota = guest ?? { limit: 20, watched: 0, remaining: 20, requiresSignIn: false };
+          setGuestQuota(quota);
+          setGuestBlocked(quota.requiresSignIn);
+        }
+        onReelsCountChange(items.length);
+      })
+      .catch((cause: unknown) => {
+        if (active) setError(cause instanceof Error ? cause.message : "Could not load Reels.");
+      })
+      .finally(() => {
+        if (active) {
+          setLoading(false);
+          setLoaded(true);
+        }
+      });
+    return () => { active = false; };
+  }, [authenticated, topic, refreshKey, onReelsCountChange]);
+
+  useEffect(() => {
+    if (reels.length > 0 && index >= reels.length) setIndex(0);
+  }, [index, reels.length]);
+
+  useEffect(() => {
+    activeReelIdRef.current = reel?.id ?? null;
+    setPaused(false);
+    setSpeed(1);
+    setProgress(0);
+    setLiveComments([]);
+    setViewerCount(0);
+    setSomeoneTyping(false);
+  }, [reel?.id]);
+
+  useEffect(() => {
+    if (!authenticated) return;
+    const token = getStoredAccessToken();
+    if (!token) return;
+    const socket = io(getApiOrigin(), {
+      auth: { token },
+      transports: ["websocket", "polling"]
+    });
+    socketRef.current = socket;
+    socket.on("connect", () => setSocketReady(true));
+    socket.on("disconnect", () => setSocketReady(false));
+    socket.on("connect_error", () => setSocketReady(false));
+    socket.on("reel:viewer-count", (event: { postId: string; viewerCount: number }) => {
+      if (event.postId === activeReelIdRef.current) setViewerCount(event.viewerCount);
+    });
+    socket.on("reel:comment:new", (comment: ReelComment) => {
+      registerIncomingComment(comment);
+    });
+    socket.on("reel:reaction", (event: ReelReactionEvent) => {
+      if (event.postId === activeReelIdRef.current) pushFloating(event.emoji);
+    });
+    socket.on("reel:typing", (event: { postId: string; userId: string; isTyping: boolean }) => {
+      if (event.postId !== activeReelIdRef.current || event.userId === user?.id) return;
+      setSomeoneTyping(event.isTyping);
+      if (typingClearRef.current) clearTimeout(typingClearRef.current);
+      if (event.isTyping) {
+        typingClearRef.current = setTimeout(() => setSomeoneTyping(false), 2500);
+      }
+    });
+    return () => {
+      socket.disconnect();
+      socketRef.current = null;
+      setSocketReady(false);
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [authenticated, user?.id]);
+
+  useEffect(() => {
+    const socket = socketRef.current;
+    const postId = reel?.id;
+    if (!socket || !postId) return;
+    const join = () => {
+      socket.emit("reel:join", { postId }, (ack: ReelAck) => {
+        if (ack?.ok && ack.viewerCount !== undefined && activeReelIdRef.current === postId) {
+          setViewerCount(ack.viewerCount);
+        }
+      });
+    };
+    if (socket.connected) join();
+    else socket.once("connect", join);
+    return () => {
+      socket.off("connect", join);
+      socket.emit("reel:leave", { postId });
+    };
+  }, [reel?.id, socketReady]);
+
+  useEffect(() => {
+    if (!reel) return;
+    const postId = reel.id;
+    const timer = setTimeout(() => {
+      if (viewedRef.current.has(postId)) return;
+      viewedRef.current.add(postId);
+      if (authenticated) {
+        recordReelView(postId)
+          .then(({ views }) => {
+            setReels((current) => current.map((item) => item.id === postId ? { ...item, views: Math.max(item.views, views) } : item));
+          })
+          .catch(() => undefined);
+        return;
+      }
+      void getGuestReelId()
+        .then((guestId) => recordReelView(postId, guestId))
+        .then(({ views, guest }) => {
+          setReels((current) => current.map((item) => item.id === postId ? { ...item, views: Math.max(item.views, views) } : item));
+          if (guest) setGuestQuota(guest);
+        })
+        .catch((cause: unknown) => {
+          if (cause instanceof ApiError && cause.code === "GUEST_REEL_LIMIT_REACHED") {
+            const quota = (cause.details as { guest?: GuestReelQuota } | null)?.guest;
+            if (quota) setGuestQuota(quota);
+            setGuestBlocked(true);
+          }
+        });
+    }, 1200);
+    return () => clearTimeout(timer);
+  }, [reel?.id, authenticated]);
+
+  useEffect(() => {
+    if (!autoScroll || !reel || paused || clearMode || liveVisible || commentsPost || chatOpen) return;
+    if (!authenticated && guestQuota?.requiresSignIn) return;
+    const timer = setInterval(() => {
+      setIndex((value) => (reels.length ? (value + 1) % reels.length : 0));
+    }, 15_000);
+    return () => clearInterval(timer);
+  }, [autoScroll, paused, clearMode, liveVisible, commentsPost, chatOpen, reels.length, reel?.id, authenticated, guestQuota?.requiresSignIn]);
+
+  const popHeart = () => {
+    heartScale.value = withSequence(
+      withSpring(1.25, MotionSystem.spring.bouncy),
+      withTiming(0.82, { duration: 130 }),
+      withTiming(0, { duration: 420 })
+    );
+  };
+
+  const toggleLike = useCallback((target: ReelItem) => {
+    if (!authenticated) {
+      onSignIn();
+      return;
+    }
+    const nextLiked = !target.liked;
+    const apply = (liked: boolean) => setReels((current) => current.map((item) => item.id === target.id
+      ? { ...item, liked, likes: Math.max(0, item.likes + (liked ? 1 : -1)) }
+      : item));
+    apply(nextLiked);
+    if (nextLiked) {
+      void updateReaction(target.id, "LIKE").catch((cause: unknown) => {
+        apply(target.liked);
+        onNotice(cause instanceof Error ? cause.message : "Could not like this reel.");
+      });
+    } else {
+      void removeReaction(target.id).catch((cause: unknown) => {
+        apply(target.liked);
+        onNotice(cause instanceof Error ? cause.message : "Could not remove your like.");
+      });
+    }
+  }, [authenticated, onNotice, onSignIn]);
+
+  const doubleTapLike = useCallback(() => {
+    popHeart();
+    if (reel && !reel.liked) toggleLike(reel);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [reel, toggleLike]);
+
+  const toggleFollow = useCallback((target: ReelItem) => {
+    if (target.author.isSelf) return;
+    if (!authenticated) {
+      onSignIn();
+      return;
+    }
+    const next = !target.following;
+    const apply = (following: boolean) => setReels((current) => current.map((item) => item.author.id === target.author.id
+      ? { ...item, following, author: { ...item.author, following } }
+      : item));
+    apply(next);
+    const request = next ? followUser(target.author.id) : unfollowUser(target.author.id);
+    void request.catch((cause: unknown) => {
+      apply(target.following);
+      onNotice(cause instanceof Error ? cause.message : "Could not update follow.");
+    });
+  }, [authenticated, onNotice, onSignIn]);
+
+  const toggleSave = useCallback((target: ReelItem) => {
+    if (!authenticated) {
+      onSignIn();
+      return;
+    }
+    const next = !target.saved;
+    const apply = (saved: boolean) => setReels((current) => current.map((item) => item.id === target.id ? { ...item, saved } : item));
+    apply(next);
+    const request = next ? saveReel(target.id) : unsaveReel(target.id);
+    void request.catch((cause: unknown) => {
+      apply(target.saved);
+      onNotice(cause instanceof Error ? cause.message : "Could not save this reel.");
+    });
+  }, [authenticated, onNotice, onSignIn]);
+
+  const shareReel = useCallback(async (target: ReelItem) => {
+    const link = target.shareUrl ?? "";
+    const message = [target.caption, link].filter(Boolean).join("\n");
+    try {
+      await Share.share({ message });
+    } catch {
+      onNotice(link ? `Share link: ${link}` : "Sharing is unavailable on this device.");
+    }
+  }, [onNotice]);
+
+  const openComments = useCallback((target: ReelItem) => {
+    if (!authenticated) {
+      onSignIn();
+      return;
+    }
+    commentsPostIdRef.current = target.id;
+    setCommentsPost(target);
+    setComments([]);
+    setCommentsDraft("");
+    setCommentsLoading(true);
+    void fetchReelComments(target.id)
+      .then(({ items }) => setComments(items))
+      .catch((cause: unknown) => onNotice(cause instanceof Error ? cause.message : "Could not load comments."))
+      .finally(() => setCommentsLoading(false));
+  }, [authenticated, onNotice, onSignIn]);
+
+  const closeComments = useCallback(() => {
+    commentsPostIdRef.current = null;
+    setCommentsPost(null);
+  }, []);
+
+  const submitComment = useCallback(async () => {
+    const target = commentsPost;
+    const body = commentsDraft.trim();
+    if (!target || !body) return;
+    setCommentBusy(true);
+    try {
+      const result = await createComment(target.id, body) as { comment?: ReelComment };
+      setCommentsDraft("");
+      if (result.comment) registerIncomingComment(result.comment);
+    } catch (cause) {
+      onNotice(cause instanceof Error ? cause.message : "Could not send your comment.");
+    } finally {
+      setCommentBusy(false);
+    }
+  }, [commentsDraft, commentsPost, onNotice, registerIncomingComment]);
+
+  const sendLiveChat = useCallback((rawBody?: string) => {
+    const target = reel;
+    const body = (rawBody ?? chatDraft).trim();
+    if (!target || !body) return;
+    if (!authenticated) {
+      onSignIn();
+      return;
+    }
+    const socket = socketRef.current;
+    if (socket && socket.connected) {
+      setChatDraft("");
+      socket.emit("reel:typing", { postId: target.id, isTyping: false });
+      localTypingReelRef.current = null;
+      socket.emit("reel:chat", { postId: target.id, body }, (ack: ReelAck) => {
+        if (!ack?.ok) {
+          setChatDraft(body);
+          onNotice(ack?.error ?? "Message could not be sent.");
+        }
+      });
+      return;
+    }
+    setChatDraft("");
+    void createComment(target.id, body)
+      .then((result) => {
+        const created = (result as { comment?: ReelComment }).comment;
+        if (created) registerIncomingComment(created);
+      })
+      .catch((cause: unknown) => onNotice(cause instanceof Error ? cause.message : "Could not send your message."));
+  }, [authenticated, chatDraft, onNotice, onSignIn, reel, registerIncomingComment]);
+
+  const changeChatDraft = useCallback((value: string) => {
+    setChatDraft(value);
+    const socket = socketRef.current;
+    const target = reel;
+    if (!target || !socket?.connected) return;
+    if (typingEmitRef.current) clearTimeout(typingEmitRef.current);
+    if (value.trim()) {
+      if (localTypingReelRef.current !== target.id) {
+        socket.emit("reel:typing", { postId: target.id, isTyping: true });
+        localTypingReelRef.current = target.id;
+      }
+      const postId = target.id;
+      typingEmitRef.current = setTimeout(() => {
+        socket.emit("reel:typing", { postId, isTyping: false });
+        if (localTypingReelRef.current === postId) localTypingReelRef.current = null;
+      }, 1200);
+    } else if (localTypingReelRef.current === target.id) {
+      socket.emit("reel:typing", { postId: target.id, isTyping: false });
+      localTypingReelRef.current = null;
+    }
+  }, [reel]);
+
+  const sendReaction = useCallback((emoji: string) => {
+    const target = reel;
+    if (!target) return;
+    if (!authenticated) {
+      onSignIn();
+      return;
+    }
+    const socket = socketRef.current;
+    if (socket?.connected) {
+      socket.emit("reel:reaction", { postId: target.id, emoji });
+      return;
+    }
+    pushFloating(emoji);
+  }, [authenticated, onSignIn, pushFloating, reel]);
+
+  const guardGuestLimit = useCallback(() => {
+    if (authenticated) return false;
+    if (guestQuota?.requiresSignIn) {
+      setGuestBlocked(true);
+      return true;
+    }
+    return false;
+  }, [authenticated, guestQuota?.requiresSignIn]);
+
+  const next = useCallback(() => {
+    if (!reels.length || guardGuestLimit()) return;
+    setIndex((value) => (value + 1) % reels.length);
+  }, [guardGuestLimit, reels.length]);
+
+  const previous = useCallback(() => {
+    if (!reels.length || guardGuestLimit()) return;
+    setIndex((value) => (value - 1 + reels.length) % reels.length);
+  }, [guardGuestLimit, reels.length]);
+
+  const swipe = Gesture.Pan()
+    .activeOffsetY([-12, 12])
+    .failOffsetX([-40, 40])
+    .runOnJS(true)
+    .onEnd((event) => {
+      if (event.translationY < -40 || event.velocityY < -500) next();
+      else if (event.translationY > 40 || event.velocityY > 500) previous();
+    });
+  const doubleTap = Gesture.Tap()
+    .numberOfTaps(2)
+    .maxDuration(320)
+    .runOnJS(true)
+    .onEnd(() => doubleTapLike());
+  const singleTap = Gesture.Tap()
+    .numberOfTaps(1)
+    .maxDuration(260)
+    .runOnJS(true)
+    .onEnd(() => setPaused((value) => !value));
+  const tap = Gesture.Exclusive(doubleTap, singleTap);
+  const hold = Gesture.LongPress()
+    .minDuration(260)
+    .runOnJS(true)
+    .onBegin(() => setSpeed(2))
+    .onFinalize(() => setSpeed(1));
+  const composed = Gesture.Simultaneous(swipe, tap, hold);
+  const heartStyle = useAnimatedStyle(() => ({
+    transform: [{ scale: heartScale.value }],
+    opacity: heartScale.value > 0 ? 1 : 0
+  }), [heartScale]);
+
+  const selectTopic = (value: string | null) => {
+    setShowTuner(false);
+    setTopic(value);
+    setIndex(0);
+  };
+
+  const topicLabel = topic ?? "For you";
+  const allTopics = [...new Set([...PRESET_TOPICS.map((item) => item.toLowerCase()), ...serverTopics])];
+  const playerHeight = Math.min(height - 150, 840);
+
+  if (!authenticated && guestBlocked) {
+    const freeLimit = guestQuota?.limit ?? 20;
+    return (
+      <View style={[styles.root, styles.gateRoot]}>
+        <LinearGradient colors={["#2A0F4A", "#111827", "#09090B"]} style={StyleSheet.absoluteFill} />
+        <View style={styles.gateCard}>
+          <View style={styles.gateIcon}><Ionicons name="lock-closed-outline" size={32} color={colors.cyan} /></View>
+          <Text style={styles.gateTitle}>You’ve watched all {freeLimit} free reels</Text>
+          <Text style={styles.gateCopy}>Sign in or create a free account to keep watching Reels, like, comment, save, follow creators and join live chat.</Text>
+          <AppButton title="Sign in to keep watching" onPress={onSignIn} icon={<Ionicons name="log-in-outline" size={17} color="#FFFFFF" />} style={{ minWidth: 240 }} />
+        </View>
+      </View>
+    );
+  }
+
+  return (
+    <View style={styles.root}>
+      <View style={[styles.player, { height: playerHeight }]}>
+        {reel ? (
+          <GestureDetector gesture={composed}>
+            <View style={StyleSheet.absoluteFill}>
+              <ReelPlayer
+                reel={reel}
+                active={!commentsPost && !liveVisible}
+                paused={paused || Boolean(commentsPost) || liveVisible}
+                speed={speed}
+                muted={muted}
+                onProgress={setProgress}
+              />
+            </View>
+          </GestureDetector>
+        ) : (
+          <LinearGradient colors={["#2A0F4A", "#0E7490"]} style={[StyleSheet.absoluteFill, styles.centerBox]}>
+            {loading ? <ActivityIndicator color="#FFFFFF" /> : null}
+            {!loading ? (
+              <>
+                <Ionicons name={error ? "cloud-offline-outline" : "film-outline"} size={34} color="rgba(255,255,255,0.7)" />
+                <Text style={styles.emptyTitle}>{error ? "Reels could not load" : loaded ? "No reels here yet" : "Loading reels…"}</Text>
+                <Text style={styles.emptyCopy}>{error || (topic ? `Nothing tagged “${topicLabel}” right now. Try For you.` : "Pull a topic filter or create your own reel.")}</Text>
+                <View style={styles.emptyActions}>
+                  <AppButton title="Try again" variant="secondary" onPress={() => setRefreshKey((value) => value + 1)} style={styles.emptyButton} />
+                  {topic ? <AppButton title="For you" onPress={() => selectTopic(null)} style={styles.emptyButton} /> : null}
+                </View>
+              </>
+            ) : null}
+          </LinearGradient>
+        )}
+
+        {reel && loading ? (
+          <View style={styles.loadingScrim} pointerEvents="none"><ActivityIndicator color="#FFFFFF" /></View>
+        ) : null}
+
+        {reel && !clearMode ? (
+          <>
+            <LinearGradient colors={["rgba(0,0,0,0.55)", "transparent", "rgba(0,0,0,0.72)"]} style={StyleSheet.absoluteFill} pointerEvents="none" />
+
+            <View style={styles.reelTopBar}>
+              <Pressable onPress={() => setShowTuner((value) => !value)} style={styles.tunerButton} accessibilityLabel="Choose reel topics">
+                <Ionicons name="options-outline" size={16} color="#FFFFFF" />
+                <Text style={styles.topButtonLabel}>{topicLabel}</Text>
+                <Ionicons name="chevron-down" size={13} color="#FFFFFF" />
+              </Pressable>
+              <View style={styles.topBarActions}>
+                <Pressable onPress={() => setMuted((value) => !value)} style={styles.iconButton} accessibilityLabel={muted ? "Unmute video" : "Mute video"}>
+                  <Ionicons name={muted ? "volume-mute" : "volume-high"} size={18} color="#FFFFFF" />
+                </Pressable>
+                <Pressable onPress={() => setLiveVisible(true)} style={styles.liveButton} accessibilityLabel="Open live rooms">
+                  <View style={styles.liveDot} /><Text style={styles.topButtonLabel}>LIVE</Text>
+                </Pressable>
+                <Pressable onPress={() => setClearMode(true)} style={styles.iconButton} accessibilityLabel="Enter clear mode">
+                  <Ionicons name="scan-outline" size={19} color="#FFFFFF" />
+                </Pressable>
+              </View>
+            </View>
+
+            {!authenticated ? (
+              <View pointerEvents="box-none" style={styles.guestRibbonWrap}>
+                <View style={styles.guestRibbon}>
+                  <Ionicons name="eye-outline" size={12} color="#FFFFFF" />
+                  <Text style={styles.guestRibbonText}>
+                    {guestQuota ? `${guestQuota.watched}/${guestQuota.limit} free reels watched` : "Guest preview · 20 free reels"}
+                  </Text>
+                  <Pressable onPress={onSignIn} style={styles.guestSignIn} accessibilityLabel="Sign in to save reels and more">
+                    <Text style={styles.guestSignInText}>Sign in</Text>
+                  </Pressable>
+                </View>
+              </View>
+            ) : null}
+
+            {showTuner ? (
+              <Animated.View entering={FadeIn.duration(180)} style={styles.tunerPanelWrap}>
+                <GlassSurface intensity={30} style={styles.tunerPanel}>
+                  <View style={styles.tunerHeading}>
+                    <Text style={styles.tunerTitle}>Your Reels algorithm</Text>
+                    <Pressable onPress={() => setShowTuner(false)}><Ionicons name="close" size={18} color={colors.textMuted} /></Pressable>
+                  </View>
+                  <Text style={styles.tunerCopy}>Pick a topic to refill the feed from Vyzu and Pixelfed creators.</Text>
+                  <View style={styles.topicList}>
+                    <Pill label="For you" active={topic === null} onPress={() => selectTopic(null)} />
+                    {allTopics.map((item) => {
+                      const label = item.charAt(0).toUpperCase() + item.slice(1);
+                      return <Pill key={item} label={label} active={topic === item} onPress={() => selectTopic(item)} />;
+                    })}
+                  </View>
+                </GlassSurface>
+              </Animated.View>
+            ) : null}
+
+            <View style={styles.rightRail}>
+              <Pressable onPress={() => toggleFollow(reel)} style={styles.railAction} accessibilityLabel="Follow creator">
+                <View style={styles.avatarWrap}>
+                  {reel.author.avatarUrl ? (
+                    <Image source={{ uri: reel.author.avatarUrl }} style={styles.railAvatarImage} />
+                  ) : (
+                    <Avatar initials={reel.author.displayName.slice(0, 1).toUpperCase()} colors={paletteFor(reel.author.id)} size={44} />
+                  )}
+                  {!reel.author.isSelf ? (
+                    <View style={[styles.followBadge, reel.following && styles.followBadgeActive]}>
+                      <Ionicons name={reel.following ? "checkmark" : "add"} size={12} color="#FFFFFF" />
+                    </View>
+                  ) : null}
+                </View>
+              </Pressable>
+              <Pressable onPress={() => toggleLike(reel)} style={styles.railAction} accessibilityLabel="Like reel">
+                <Ionicons name={reel.liked ? "heart" : "heart-outline"} size={31} color={reel.liked ? "#FB7185" : "#FFFFFF"} />
+                <Text style={styles.railCount}>{formatCount(reel.likes)}</Text>
+              </Pressable>
+              <Pressable onPress={() => openComments(reel)} style={styles.railAction} accessibilityLabel="Open comments">
+                <Ionicons name="chatbubble-ellipses-outline" size={28} color="#FFFFFF" />
+                <Text style={styles.railCount}>{formatCount(reel.comments)}</Text>
+              </Pressable>
+              <Pressable onPress={() => void shareReel(reel)} style={styles.railAction} accessibilityLabel="Share reel">
+                <Ionicons name="paper-plane-outline" size={27} color="#FFFFFF" />
+                <Text style={styles.railCount}>Share</Text>
+              </Pressable>
+              <Pressable onPress={() => toggleSave(reel)} style={styles.railAction} accessibilityLabel="Save reel">
+                <Ionicons name={reel.saved ? "bookmark" : "bookmark-outline"} size={27} color={reel.saved ? colors.amber : "#FFFFFF"} />
+                <Text style={styles.railCount}>{reel.saved ? "Saved" : "Save"}</Text>
+              </Pressable>
+              <Pressable onPress={() => setChatOpen(true)} style={styles.railAction} accessibilityLabel="Open reel sound info">
+                <View style={styles.recordOuter}><View style={styles.recordInner}><Ionicons name="musical-note" size={13} color="#FFFFFF" /></View></View>
+                <Text style={styles.railCount}>Sound</Text>
+              </Pressable>
+            </View>
+
+            {floating.map((item) => (
+              <Animated.View
+                key={item.id}
+                entering={FadeInUp.duration(220)}
+                exiting={FadeOutUp.duration(260)}
+                pointerEvents="none"
+                style={[styles.floatingReaction, { left: `${item.left}%` }]}
+              >
+                <Text style={styles.floatingEmoji}>{item.emoji}</Text>
+              </Animated.View>
+            ))}
+
+            {!chatOpen ? (
+              <>
+                {liveComments.length > 0 ? (
+                  <View pointerEvents="none" style={styles.liveOverlay}>
+                    {liveComments.slice(-3).map((comment) => (
+                      <View key={comment.id} style={styles.liveBubble}>
+                        <Text style={styles.liveAuthor}>@{comment.author.username}</Text>
+                        <Text numberOfLines={2} style={styles.liveBody}>{comment.body}</Text>
+                      </View>
+                    ))}
+                  </View>
+                ) : null}
+                <Pressable onPress={() => setChatOpen(true)} style={styles.chatPill} accessibilityLabel="Open live chat">
+                  <View style={styles.liveDot} />
+                  <Text style={styles.chatPillText}>{viewerCount > 0 ? `${formatCount(viewerCount)} watching · Live chat` : "Live chat"}</Text>
+                  <Ionicons name="chatbubbles-outline" size={14} color="#FFFFFF" />
+                </Pressable>
+              </>
+            ) : null}
+
+            {!chatOpen ? (
+              <View style={styles.reelBottom}>
+                <View style={styles.creatorRow}>
+                  <Text style={styles.creatorHandle}>@{reel.author.username}</Text>
+                  {reel.author.isVerified ? <Ionicons name="checkmark-circle" size={14} color={colors.cyan} /> : null}
+                  {reel.source === "pixelfed" ? <View style={styles.sourceBadge}><Text style={styles.sourceBadgeText}>Pixelfed</Text></View> : null}
+                  {!reel.author.isSelf ? (
+                    <Pressable onPress={() => toggleFollow(reel)} style={[styles.followPill, reel.following && styles.followingPill]}>
+                      <Text style={styles.followText}>{reel.following ? "Following" : "Follow"}</Text>
+                    </Pressable>
+                  ) : null}
+                </View>
+                <Text numberOfLines={3} style={styles.reelCaption}>{reel.caption}</Text>
+                {reel.tags.length ? (
+                  <Text numberOfLines={1} style={styles.reelTags}>{reel.tags.slice(0, 5).map((tag) => `#${tag}`).join("  ")}</Text>
+                ) : null}
+                <View style={styles.soundRow}>
+                  <Ionicons name="musical-note" size={12} color="#FFFFFF" />
+                  <Text numberOfLines={1} style={styles.soundText}>{reel.sound}</Text>
+                </View>
+                <View style={styles.progressRow}>
+                  <View style={styles.reelProgress}><View style={[styles.reelProgressFill, { width: `${Math.round(progress * 100)}%` }]} /></View>
+                  <Text style={styles.viewsLabel}>{formatCount(reel.views)} views</Text>
+                </View>
+              </View>
+            ) : null}
+
+            {chatOpen ? (
+              <Animated.View entering={FadeIn.duration(160)} style={styles.chatPanel}>
+                <View style={styles.chatPanelHeader}>
+                  <View style={styles.liveBadge}><View style={styles.liveDot} /><Text style={styles.liveBadgeText}>LIVE CHAT</Text></View>
+                  <View style={styles.viewerBadge}><Ionicons name="eye-outline" size={13} color="#FFFFFF" /><Text style={styles.viewerText}>{viewerCount}</Text></View>
+                  <Text style={styles.chatPanelHandle}>@{reel.author.username}</Text>
+                  <Pressable onPress={() => setChatOpen(false)} accessibilityLabel="Close live chat" style={styles.chatClose}>
+                    <Ionicons name="close" size={17} color="#FFFFFF" />
+                  </Pressable>
+                </View>
+                <View style={styles.chatQuickRow}>
+                  {QUICK_REACTIONS.map((emoji) => (
+                    <Pressable key={emoji} onPress={() => sendReaction(emoji)} style={styles.quickReactionButton}>
+                      <Text style={styles.quickReactionEmoji}>{emoji}</Text>
+                    </Pressable>
+                  ))}
+                </View>
+                <View style={styles.chatMessages}>
+                  {liveComments.length === 0 ? (
+                    <Text style={styles.chatEmpty}>Say something kind — your message floats live over the reel.</Text>
+                  ) : liveComments.slice(-5).map((comment) => (
+                    <View key={comment.id} style={styles.chatRow}>
+                      <Text style={styles.chatAuthor}>@{comment.author.username}</Text>
+                      <Text style={styles.chatBody}>{comment.body}</Text>
+                    </View>
+                  ))}
+                  {someoneTyping ? <Text style={styles.typingText}>Someone is typing…</Text> : null}
+                </View>
+                <View style={styles.chatComposer}>
+                  <TextInput
+                    value={chatDraft}
+                    onChangeText={changeChatDraft}
+                    onSubmitEditing={() => sendLiveChat()}
+                    placeholder={socketReady ? "Chat live over this reel…" : "Connecting…"}
+                    placeholderTextColor="rgba(255,255,255,0.62)"
+                    style={styles.chatInput}
+                    maxLength={500}
+                    returnKeyType="send"
+                    accessibilityLabel="Live chat message"
+                  />
+                  <Pressable onPress={() => sendLiveChat()} disabled={!chatDraft.trim()} style={[styles.chatSend, !chatDraft.trim() && { opacity: 0.45 }]} accessibilityLabel="Send live chat message">
+                    <Ionicons name="arrow-up" size={18} color="#FFFFFF" />
+                  </Pressable>
+                </View>
+              </Animated.View>
+            ) : null}
+
+            {paused && !commentsPost && !liveVisible ? (
+              <View pointerEvents="none" style={styles.pausedBadge}>
+                <Ionicons name="play" size={18} color="#FFFFFF" />
+                <Text style={styles.pausedText}>Paused</Text>
+              </View>
+            ) : null}
+            {speed > 1 ? <View pointerEvents="none" style={styles.speedBadge}><Text style={styles.speedText}>2× SPEED</Text></View> : null}
+            <Animated.View pointerEvents="none" style={[styles.heartBurst, heartStyle]}><Ionicons name="heart" size={104} color="#FFFFFF" /></Animated.View>
+          </>
+        ) : null}
+
+        {reel && clearMode ? (
+          <Pressable onPress={() => setClearMode(false)} style={styles.clearExit}>
+            <Ionicons name="scan-outline" size={22} color="#FFFFFF" />
+            <Text style={styles.clearExitText}>Tap anywhere to exit clear mode</Text>
+          </Pressable>
+        ) : null}
+      </View>
+
+      <GlassSurface intensity={22} style={styles.reelFooterControls}>
+        <Pressable onPress={() => setAutoScroll((value) => !value)} style={styles.footerToggle}>
+          <Ionicons name={autoScroll ? "play-skip-forward" : "play-skip-forward-outline"} size={16} color={autoScroll ? colors.cyan : colors.textMuted} />
+          <Text style={[styles.footerToggleText, autoScroll && { color: colors.cyan }]}>Auto-scroll {autoScroll ? "on" : "off"}</Text>
+        </Pressable>
+        <Text style={styles.swipeHint}>
+          {!authenticated && guestQuota?.requiresSignIn
+            ? "Free preview limit reached · Sign in to keep watching"
+            : `${ownReels > 0 ? `${ownReels} of your reels · ` : ""}Swipe up for more`}
+        </Text>
+        <View style={styles.footerActions}>
+          <Pressable onPress={onCreateReel} style={styles.footerIconButton} accessibilityLabel="Create a reel">
+            <Ionicons name="add-circle-outline" size={19} color={colors.text} />
+          </Pressable>
+          <Pressable onPress={previous} style={styles.footerIconButton} accessibilityLabel="Previous reel">
+            <Ionicons name="chevron-up" size={18} color={colors.text} />
+          </Pressable>
+          <Pressable onPress={next} style={styles.footerIconButton} accessibilityLabel="Next reel">
+            <Ionicons name="chevron-down" size={18} color={colors.text} />
+          </Pressable>
+        </View>
+      </GlassSurface>
+
+      <ReelCommentsSheet
+        visible={Boolean(commentsPost)}
+        reel={commentsPost}
+        comments={comments}
+        loading={commentsLoading}
+        draft={commentsDraft}
+        busy={commentBusy}
+        onChangeDraft={setCommentsDraft}
+        onSend={() => { void submitComment(); }}
+        onClose={closeComments}
+      />
+      <LiveRoomsSheet
+        visible={liveVisible}
+        authenticated={authenticated}
+        user={user}
+        onClose={() => setLiveVisible(false)}
+        onSignIn={onSignIn}
+        onNotice={onNotice}
+      />
+    </View>
+  );
+}
+
+const styles = StyleSheet.create({
+  root: { width: "100%", alignSelf: "center", flex: 1, backgroundColor: colors.background, paddingHorizontal: 10, paddingTop: 6, paddingBottom: 8, maxWidth: 620 },
+  player: { position: "relative", zIndex: 1, flex: 1, minHeight: 380, borderRadius: 28, overflow: "hidden", borderWidth: 1, borderColor: "rgba(255,255,255,0.12)", backgroundColor: "#120B20" },
+  centerBox: { alignItems: "center", justifyContent: "center", paddingHorizontal: 30, gap: 10 },
+  emptyTitle: { color: "#FFFFFF", fontSize: 18, fontWeight: "800", textAlign: "center", marginTop: 4 },
+  emptyCopy: { color: "rgba(255,255,255,0.72)", fontSize: 11, lineHeight: 17, textAlign: "center" },
+  emptyActions: { flexDirection: "row", gap: 10, marginTop: 8 },
+  emptyButton: { minWidth: 120, minHeight: 42, paddingHorizontal: 16 },
+  loadingScrim: { ...StyleSheet.absoluteFill, alignItems: "center", justifyContent: "center", backgroundColor: "rgba(0,0,0,0.3)" },
+  gateRoot: { alignItems: "center", justifyContent: "center", paddingHorizontal: 16, borderRadius: 28, overflow: "hidden" },
+  gateCard: { alignItems: "center", gap: 12, paddingHorizontal: 24 },
+  gateIcon: { width: 72, height: 72, borderRadius: 26, alignItems: "center", justifyContent: "center", backgroundColor: "rgba(6,182,212,0.16)", borderWidth: 1, borderColor: "rgba(255,255,255,0.14)" },
+  gateTitle: { color: "#FFFFFF", fontSize: 24, fontWeight: "800", letterSpacing: -0.8, textAlign: "center" },
+  gateCopy: { color: "rgba(255,255,255,0.75)", fontSize: 12, lineHeight: 19, textAlign: "center", marginBottom: 6 },
+  guestRibbonWrap: { position: "absolute", top: 58, left: 14, right: 14, zIndex: 11, alignItems: "flex-start" },
+  guestRibbon: { flexDirection: "row", alignItems: "center", gap: 6, height: 28, paddingLeft: 10, paddingRight: 4, borderRadius: 99, backgroundColor: "rgba(9,9,11,0.56)", borderWidth: 1, borderColor: "rgba(255,255,255,0.16)" },
+  guestRibbonText: { color: "#FFFFFF", fontSize: 9, fontWeight: "700" },
+  guestSignIn: { marginLeft: 2, paddingHorizontal: 9, paddingVertical: 4, borderRadius: 99, backgroundColor: colors.violet },
+  guestSignInText: { color: "#FFFFFF", fontSize: 8.5, fontWeight: "800" },
+  reelTopBar: { position: "absolute", top: 14, left: 14, right: 14, zIndex: 12, flexDirection: "row", justifyContent: "space-between", alignItems: "center" },
+  topBarActions: { flexDirection: "row", alignItems: "center", gap: 7 },
+  tunerButton: { backgroundColor: "rgba(9,9,11,0.42)", borderColor: "rgba(255,255,255,0.18)", borderWidth: 1, borderRadius: 99, height: 37, flexDirection: "row", alignItems: "center", gap: 7, paddingHorizontal: 12 },
+  topButtonLabel: { color: "#FFFFFF", fontSize: 10, fontWeight: "800", textTransform: "capitalize" },
+  iconButton: { width: 37, height: 37, borderRadius: 13, alignItems: "center", justifyContent: "center", backgroundColor: "rgba(9,9,11,0.42)", borderWidth: 1, borderColor: "rgba(255,255,255,0.14)" },
+  liveButton: { backgroundColor: "rgba(225,29,72,0.9)", borderColor: "rgba(255,255,255,0.25)", borderWidth: 1, borderRadius: 99, height: 37, flexDirection: "row", alignItems: "center", gap: 6, paddingHorizontal: 12 },
+  liveDot: { width: 6, height: 6, borderRadius: 4, backgroundColor: "#FFFFFF" },
+  tunerPanelWrap: { position: "absolute", top: 60, left: 14, right: 14, zIndex: 20 },
+  tunerPanel: { padding: 15, borderRadius: 19, backgroundColor: "rgba(17,17,22,0.9)" },
+  tunerHeading: { flexDirection: "row", justifyContent: "space-between", alignItems: "center" },
+  tunerTitle: { color: colors.text, fontSize: 13, fontWeight: "800" },
+  tunerCopy: { color: colors.textMuted, fontSize: 10, marginTop: 5, marginBottom: 13 },
+  topicList: { flexDirection: "row", flexWrap: "wrap", gap: 7 },
+  rightRail: { position: "absolute", right: 8, bottom: 24, zIndex: 8, alignItems: "center", gap: 15 },
+  railAction: { alignItems: "center", gap: 3, minWidth: 48 },
+  railCount: { color: "#FFFFFF", fontSize: 9, fontWeight: "700", textShadowColor: "#000000", textShadowRadius: 6 },
+  avatarWrap: { position: "relative", marginBottom: 3 },
+  railAvatarImage: { width: 44, height: 44, borderRadius: 22, borderWidth: 2, borderColor: "#FFFFFF", backgroundColor: "#222" },
+  followBadge: { position: "absolute", bottom: -6, alignSelf: "center", width: 20, height: 20, borderRadius: 10, backgroundColor: colors.rose, alignItems: "center", justifyContent: "center", borderWidth: 1.5, borderColor: "#120B20" },
+  followBadgeActive: { backgroundColor: colors.violet },
+  recordOuter: { width: 38, height: 38, borderRadius: 19, backgroundColor: "rgba(9,9,11,0.55)", borderWidth: 1, borderColor: "rgba(255,255,255,0.55)", alignItems: "center", justifyContent: "center" },
+  recordInner: { width: 25, height: 25, borderRadius: 13, backgroundColor: "#7C3AED", alignItems: "center", justifyContent: "center" },
+  reelBottom: { position: "absolute", left: 14, right: 68, bottom: 14, zIndex: 7 },
+  creatorRow: { flexDirection: "row", alignItems: "center", gap: 7, marginBottom: 8 },
+  creatorHandle: { color: "#FFFFFF", fontSize: 13, fontWeight: "800", textShadowColor: "#000000", textShadowRadius: 6 },
+  followPill: { paddingVertical: 5, paddingHorizontal: 11, borderRadius: 99, borderWidth: 1, borderColor: "rgba(255,255,255,0.85)", marginLeft: 2 },
+  followingPill: { backgroundColor: "rgba(255,255,255,0.16)", borderColor: "rgba(255,255,255,0.4)" },
+  followText: { color: "#FFFFFF", fontSize: 9, fontWeight: "800" },
+  sourceBadge: { paddingHorizontal: 6, paddingVertical: 2, borderRadius: 6, backgroundColor: "rgba(6,182,212,0.24)", borderWidth: 1, borderColor: "rgba(6,182,212,0.5)" },
+  sourceBadgeText: { color: "#A5F3FC", fontSize: 8, fontWeight: "800" },
+  reelCaption: { color: "#FFFFFF", fontSize: 12, lineHeight: 17, fontWeight: "600", marginBottom: 5, textShadowColor: "rgba(0,0,0,0.5)", textShadowRadius: 8 },
+  reelTags: { color: "#A5F3FC", fontSize: 10, fontWeight: "700", marginBottom: 6 },
+  soundRow: { flexDirection: "row", alignItems: "center", gap: 5 },
+  soundText: { color: "rgba(255,255,255,0.85)", fontSize: 9, flexShrink: 1 },
+  progressRow: { flexDirection: "row", alignItems: "center", gap: 8, marginTop: 10 },
+  reelProgress: { flex: 1, height: 2.5, borderRadius: 2, backgroundColor: "rgba(255,255,255,0.28)", overflow: "hidden" },
+  reelProgressFill: { height: "100%", backgroundColor: "#FFFFFF" },
+  viewsLabel: { color: "rgba(255,255,255,0.78)", fontSize: 9, fontWeight: "700" },
+  chatPill: { position: "absolute", left: 14, bottom: 132, zIndex: 8, flexDirection: "row", alignItems: "center", gap: 6, height: 32, paddingHorizontal: 11, borderRadius: 99, backgroundColor: "rgba(9,9,11,0.52)", borderWidth: 1, borderColor: "rgba(255,255,255,0.16)" },
+  chatPillText: { color: "#FFFFFF", fontSize: 9.5, fontWeight: "700" },
+  liveOverlay: { position: "absolute", left: 14, right: 72, bottom: 172, zIndex: 7, gap: 6 },
+  liveBubble: { alignSelf: "flex-start", maxWidth: "100%", flexDirection: "row", flexWrap: "wrap", alignItems: "baseline", columnGap: 5, paddingHorizontal: 10, paddingVertical: 6, borderRadius: 13, backgroundColor: "rgba(9,9,11,0.5)" },
+  liveAuthor: { color: "#7DD3FC", fontSize: 9.5, fontWeight: "800" },
+  liveBody: { color: "#FFFFFF", fontSize: 10.5, lineHeight: 15, flexShrink: 1 },
+  floatingReaction: { position: "absolute", bottom: 190, zIndex: 9 },
+  floatingEmoji: { fontSize: 28 },
+  chatPanel: { position: "absolute", left: 10, right: 10, bottom: 10, zIndex: 18, borderRadius: 20, padding: 12, gap: 8, backgroundColor: "rgba(9,9,11,0.78)", borderWidth: 1, borderColor: "rgba(255,255,255,0.14)" },
+  chatPanelHeader: { flexDirection: "row", alignItems: "center", gap: 8 },
+  liveBadge: { flexDirection: "row", alignItems: "center", gap: 5, paddingHorizontal: 8, paddingVertical: 4, borderRadius: 7, backgroundColor: colors.rose },
+  liveBadgeText: { color: "#FFFFFF", fontSize: 8, fontWeight: "800", letterSpacing: 0.6 },
+  viewerBadge: { flexDirection: "row", alignItems: "center", gap: 4, paddingHorizontal: 7, paddingVertical: 4, borderRadius: 7, backgroundColor: "rgba(255,255,255,0.12)" },
+  viewerText: { color: "#FFFFFF", fontSize: 9, fontWeight: "700" },
+  chatPanelHandle: { color: "rgba(255,255,255,0.78)", fontSize: 10, fontWeight: "700", flex: 1 },
+  chatClose: { width: 28, height: 28, borderRadius: 10, alignItems: "center", justifyContent: "center", backgroundColor: "rgba(255,255,255,0.12)" },
+  chatQuickRow: { flexDirection: "row", gap: 6, justifyContent: "space-between" },
+  quickReactionButton: { flex: 1, height: 32, alignItems: "center", justifyContent: "center", borderRadius: 10, backgroundColor: "rgba(255,255,255,0.08)" },
+  quickReactionEmoji: { fontSize: 16 },
+  chatMessages: { minHeight: 66, maxHeight: 122, gap: 5, paddingHorizontal: 2 },
+  chatRow: { flexDirection: "row", flexWrap: "wrap", alignItems: "baseline", columnGap: 5 },
+  chatAuthor: { color: "#7DD3FC", fontSize: 10, fontWeight: "800" },
+  chatBody: { color: "#FFFFFF", fontSize: 11, lineHeight: 16, flexShrink: 1 },
+  chatEmpty: { color: "rgba(255,255,255,0.62)", fontSize: 10, textAlign: "center", marginTop: 18 },
+  typingText: { color: colors.cyan, fontSize: 9, fontStyle: "italic" },
+  chatComposer: { flexDirection: "row", alignItems: "center", gap: 8, padding: 6, paddingLeft: 11, borderRadius: 15, backgroundColor: "rgba(255,255,255,0.09)", borderWidth: 1, borderColor: "rgba(255,255,255,0.12)" },
+  chatInput: { flex: 1, color: "#FFFFFF", fontSize: 11.5, minHeight: 34, paddingVertical: 4 },
+  chatSend: { width: 34, height: 34, borderRadius: 12, alignItems: "center", justifyContent: "center", backgroundColor: colors.violet },
+  pausedBadge: { position: "absolute", alignSelf: "center", top: "45%", alignItems: "center", gap: 7, backgroundColor: "rgba(9,9,11,0.42)", borderRadius: 18, padding: 16, zIndex: 11 },
+  pausedText: { color: "#FFFFFF", fontSize: 10, fontWeight: "700" },
+  speedBadge: { position: "absolute", top: "45%", alignSelf: "center", borderRadius: 10, paddingHorizontal: 12, paddingVertical: 7, backgroundColor: "rgba(9,9,11,0.52)", zIndex: 11 },
+  speedText: { color: "#FFFFFF", fontSize: 11, fontWeight: "800", letterSpacing: 1 },
+  heartBurst: { position: "absolute", alignSelf: "center", top: "40%", zIndex: 11, shadowColor: "#EC4899", shadowRadius: 26, shadowOpacity: 0.65 },
+  clearExit: { ...StyleSheet.absoluteFill, alignItems: "center", justifyContent: "center", gap: 10, zIndex: 30 },
+  clearExitText: { color: "rgba(255,255,255,0.78)", fontSize: 10, fontWeight: "600" },
+  reelFooterControls: { zIndex: 0, minHeight: 42, marginHorizontal: 10, marginTop: 4, paddingHorizontal: 11, flexDirection: "row", alignItems: "center", justifyContent: "space-between", borderRadius: 16 },
+  footerToggle: { flexDirection: "row", alignItems: "center", gap: 5 },
+  footerToggleText: { color: colors.textMuted, fontSize: 9 },
+  swipeHint: { color: colors.textQuiet, fontSize: 9, flexShrink: 1, marginHorizontal: 6 },
+  footerActions: { flexDirection: "row", alignItems: "center", gap: 4 },
+  footerIconButton: { width: 28, height: 28, borderRadius: 9, alignItems: "center", justifyContent: "center" }
+});

@@ -1,0 +1,209 @@
+import { createHash } from "node:crypto";
+import { AuthProvider } from "@prisma/client";
+import { Router } from "express";
+import { z } from "zod";
+import { authenticate, createSession, getAuthenticatedUser, hashPassword, refreshSession, revokeRefreshToken, verifyPassword } from "../auth";
+import { prisma } from "../db";
+import { HttpError } from "../errors";
+import { generateOtpCode, hashOtp, sendEmailOtp, verifyOtpHash } from "../otp.service";
+import { redisRateLimit } from "../rate-limit";
+import { redis } from "../redis";
+
+export const authRouter = Router();
+authRouter.use(redisRateLimit({ windowMs: 60_000, limit: 30, namespace: "auth" }));
+
+const signupSchema = z.object({
+  username: z.string().trim().min(3).max(30).regex(/^[a-zA-Z0-9._]+$/),
+  displayName: z.string().trim().min(1).max(80),
+  email: z.string().trim().email().max(320).transform((value) => value.toLowerCase()),
+  password: z.string().min(10).max(128)
+});
+
+const signinSchema = z.object({
+  email: z.string().trim().email().max(320).transform((value) => value.toLowerCase()),
+  password: z.string().min(1).max(128)
+});
+
+const emailOtpRequestSchema = z.object({
+  email: z.string().trim().email().max(320).transform((value) => value.toLowerCase())
+});
+const emailOtpVerifySchema = emailOtpRequestSchema.extend({
+  code: z.string().regex(/^\d{6}$/)
+});
+const emailOtpPurpose = "SIGN_IN_EMAIL";
+const emailOtpMessage = "If an account exists for that email, a sign-in code will be sent.";
+
+authRouter.post("/otp/email/request", async (request, response) => {
+  const { email } = emailOtpRequestSchema.parse(request.body);
+  const destinationKey = createHash("sha256").update(email).digest("hex");
+  const cooldown = await redis.set(`vyzu:otp:email:cooldown:${destinationKey}`, "1", "EX", 60, "NX");
+  const dailyCount = await redis.incr(`vyzu:otp:email:daily:${destinationKey}`);
+  if (dailyCount === 1) await redis.expire(`vyzu:otp:email:daily:${destinationKey}`, 86_400);
+  if (!cooldown || dailyCount > 5) {
+    response.status(202).json({ message: emailOtpMessage });
+    return;
+  }
+
+  const user = await prisma.user.findFirst({
+    where: { email, deletedAt: null },
+    select: { id: true }
+  });
+  if (!user) {
+    response.status(202).json({ message: emailOtpMessage });
+    return;
+  }
+
+  const code = generateOtpCode();
+  const expiresAt = new Date(Date.now() + 10 * 60_000);
+  const challenge = await prisma.$transaction(async (transaction) => {
+    await transaction.otpChallenge.updateMany({
+      where: { destination: email, purpose: emailOtpPurpose, consumedAt: null },
+      data: { consumedAt: new Date() }
+    });
+    const created = await transaction.otpChallenge.create({
+      data: {
+        userId: user.id,
+        destination: email,
+        purpose: emailOtpPurpose,
+        codeHash: "",
+        expiresAt
+      },
+      select: { id: true }
+    });
+    await transaction.otpChallenge.update({
+      where: { id: created.id },
+      data: { codeHash: hashOtp(created.id, code) }
+    });
+    return created;
+  });
+
+  try {
+    await sendEmailOtp(email, code);
+  } catch (error) {
+    await prisma.otpChallenge.updateMany({
+      where: { id: challenge.id, consumedAt: null },
+      data: { consumedAt: new Date() }
+    });
+    throw error;
+  }
+
+  response.status(202).json({ message: emailOtpMessage });
+});
+
+authRouter.post("/otp/email/verify", async (request, response) => {
+  const { email, code } = emailOtpVerifySchema.parse(request.body);
+  const challenge = await prisma.otpChallenge.findFirst({
+    where: {
+      destination: email,
+      purpose: emailOtpPurpose,
+      consumedAt: null,
+      expiresAt: { gt: new Date() },
+      attempts: { lt: 5 }
+    },
+    orderBy: { createdAt: "desc" }
+  });
+  if (!challenge || !verifyOtpHash(challenge.id, code, challenge.codeHash)) {
+    if (challenge) {
+      await prisma.otpChallenge.updateMany({
+        where: { id: challenge.id, consumedAt: null, attempts: { lt: 5 } },
+        data: { attempts: { increment: 1 } }
+      });
+    }
+    throw new HttpError(401, "Invalid or expired sign-in code");
+  }
+  if (!challenge.userId) throw new HttpError(401, "Invalid or expired sign-in code");
+
+  const user = await prisma.user.findFirst({
+    where: { id: challenge.userId, email, deletedAt: null },
+    select: { id: true, username: true, displayName: true }
+  });
+  if (!user) throw new HttpError(401, "Invalid or expired sign-in code");
+
+  const consumed = await prisma.otpChallenge.updateMany({
+    where: {
+      id: challenge.id,
+      userId: user.id,
+      consumedAt: null,
+      expiresAt: { gt: new Date() },
+      attempts: { lt: 5 }
+    },
+    data: { consumedAt: new Date() }
+  });
+  if (consumed.count !== 1) throw new HttpError(401, "Invalid or expired sign-in code");
+
+  await prisma.authIdentity.upsert({
+    where: { provider_providerSubject: { provider: AuthProvider.EMAIL, providerSubject: email } },
+    create: { userId: user.id, provider: AuthProvider.EMAIL, providerSubject: email, verifiedAt: new Date() },
+    update: { verifiedAt: new Date() }
+  });
+  response.json({ user, ...await createSession(user) });
+});
+
+authRouter.post("/signup", async (request, response) => {
+  const input = signupSchema.parse(request.body);
+  const user = await prisma.$transaction(async (transaction) => {
+    const account = await transaction.user.create({
+      data: {
+        username: input.username.toLowerCase(),
+        displayName: input.displayName,
+        email: input.email,
+        identities: {
+          create: {
+            provider: AuthProvider.EMAIL,
+            providerSubject: input.email,
+            passwordHash: await hashPassword(input.password)
+          }
+        }
+      },
+      select: { id: true, username: true, displayName: true }
+    });
+    await transaction.userSettings.create({ data: { userId: account.id } });
+    return account;
+  });
+  response.status(201).json({ user, ...await createSession(user) });
+});
+
+authRouter.post("/signin", async (request, response) => {
+  const input = signinSchema.parse(request.body);
+  const identity = await prisma.authIdentity.findFirst({
+    where: { provider: AuthProvider.EMAIL, providerSubject: input.email },
+    include: { user: true }
+  });
+  if (!identity?.passwordHash || identity.user.deletedAt || !(await verifyPassword(input.password, identity.passwordHash))) {
+    throw new HttpError(401, "Invalid email or password");
+  }
+  response.json({
+    user: { id: identity.user.id, username: identity.user.username, displayName: identity.user.displayName },
+    ...await createSession(identity.user)
+  });
+});
+
+authRouter.post("/refresh", async (request, response) => {
+  const input = z.object({ refreshToken: z.string().min(32).max(256) }).parse(request.body);
+  response.json(await refreshSession(input.refreshToken));
+});
+
+authRouter.post("/logout", authenticate, async (request, response) => {
+  const input = z.object({ refreshToken: z.string().min(32).max(256) }).parse(request.body);
+  await revokeRefreshToken(input.refreshToken, getAuthenticatedUser(request).id);
+  response.status(204).end();
+});
+
+authRouter.get("/me", authenticate, async (request, response) => {
+  const user = getAuthenticatedUser(request);
+  const profile = await prisma.user.findUniqueOrThrow({
+    where: { id: user.id },
+    select: {
+      id: true,
+      username: true,
+      displayName: true,
+      bio: true,
+      website: true,
+      isPrivate: true,
+      isVerified: true,
+      isCreator: true,
+      createdAt: true
+    }
+  });
+  response.json({ user: profile });
+});

@@ -1,0 +1,44 @@
+{
+  "expo": {
+    "name": "Vyzu",
+    "slug": "vyzu",
+    "scheme": "vyzu",
+    "version": "1.0.0",
+    "orientation": "portrait",
+    "userInterfaceStyle": "dark",
+    "icon": "./assets/vyzu-logo.png",
+    "splash": {
+      "image": "./assets/vyzu-logo.png",
+      "resizeMode": "contain",
+      "backgroundColor": "#09090B"
+    },
+    "web": {
+      "bundler": "metro",
+      "favicon": "./assets/vyzu-logo.png"
+    },
+    "plugins": [
+      "expo-router",
+      "expo-secure-store",
+      [
+        "expo-image-picker",
+        {
+          "photosPermission": "Vyzu uses selected photos and videos to create posts and stories.",
+          "cameraPermission": "Vyzu uses your camera to capture posts and stories.",
+          "microphonePermission": "Vyzu uses your microphone when recording videos and voice notes."
+        }
+      ],
+      [
+        "expo-splash-screen",
+        {
+          "image": "./assets/vyzu-logo.png",
+          "imageWidth": 180,
+          "resizeMode": "contain",
+          "backgroundColor": "#09090B"
+        }
+      ]
+    ],
+    "experiments": {
+      "typedRoutes": true
+    }
+  }
+}

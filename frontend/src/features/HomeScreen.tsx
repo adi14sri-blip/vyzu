@@ -1,0 +1,334 @@
+import { useEffect, useMemo, useState } from "react";
+import {
+  Image,
+  Pressable,
+  ScrollView,
+  StyleSheet,
+  Text,
+  TextInput,
+  View,
+  useWindowDimensions,
+  type ImageStyle
+} from "react-native";
+import { Ionicons } from "@expo/vector-icons";
+import { LinearGradient } from "expo-linear-gradient";
+import Animated, { FadeInDown } from "react-native-reanimated";
+import { AppButton, Avatar, BrandHeader, GlassCard, GlassSurface, SectionHeading, Surface } from "../components/Primitives";
+import { demoPeople, demoPosts } from "./demo-data";
+import type { FeedPost, UserProfile } from "../services/api";
+import { fetchMediaPlayback, getApiUrl, removeReaction, updateReaction } from "../services/api";
+import { colors, radius, spacing } from "../theme/tokens";
+
+const postArts = [
+  { colors: ["#231047", "#4C1D95", "#0E7490"], line: "A little\nmore color.", label: "NOTES FROM MAYA’S STUDIO", tag: "CREATIVE LIFE" },
+  { colors: ["#062F2B", "#065F46", "#155E75"], line: "Take the\nlong way.", label: "FIELD NOTES · 07:42 AM", tag: "OUTDOORS" },
+  { colors: ["#40130C", "#9A3412", "#713F12"], line: "Made with\na little love.", label: "SUNDAY TABLE", tag: "GOOD FOOD" }
+] as const;
+const reactions = ["❤️", "🥰", "👏", "😂", "✨", "🙌"];
+const imagePostArtworkStyle: ImageStyle = {
+  height: 220,
+  borderRadius: 18,
+  padding: 18,
+  justifyContent: "space-between",
+  overflow: "hidden"
+};
+
+function StoryRail({ onStory }: { onStory: (name: string) => void }) {
+  return (
+    <GlassSurface intensity={18} style={styles.storyCard}>
+      <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={styles.storyRail}>
+        {demoPeople.map((person, index) => (
+          <Pressable key={person.username} onPress={() => onStory(person.name)} style={styles.storyItem}>
+            <View style={[styles.storyRing, index === 0 && styles.storyRingOwn, index > 0 && { borderColor: `${person.color[0]}B0` }]}>
+              <Avatar initials={person.initials} colors={person.color} size={index === 0 ? 53 : 51} />
+              {index === 0 ? <View style={styles.storyAdd}><Ionicons name="add" size={14} color="#FFFFFF" /></View> : null}
+            </View>
+            <Text numberOfLines={1} style={styles.storyName}>{person.name}</Text>
+          </Pressable>
+        ))}
+      </ScrollView>
+    </GlassSurface>
+  );
+}
+
+function PostCard({
+  post,
+  index,
+  authenticated,
+  onComment,
+  onNotice
+}: {
+  post: FeedPost;
+  index: number;
+  authenticated: boolean;
+  onComment: (post: FeedPost) => void;
+  onNotice: (message: string) => void;
+}) {
+  const [liked, setLiked] = useState(false);
+  const [saved, setSaved] = useState(false);
+  const [count, setCount] = useState(post._count?.reactions ?? 0);
+  const [mediaUrl, setMediaUrl] = useState<string | null>(null);
+  const art = postArts[index % postArts.length]!;
+  const initials = post.author.displayName.split(" ").map((name) => name[0]).join("").slice(0, 2).toUpperCase();
+  const colorset = index % 3 === 0 ? ["#7C3AED", "#EC4899"] as const : index % 3 === 1 ? ["#0891B2", "#2563EB"] as const : ["#F97316", "#E11D48"] as const;
+  const time = useMemo(() => {
+    const minutes = Math.max(1, Math.floor((Date.now() - new Date(post.createdAt).getTime()) / 60_000));
+    if (minutes < 60) return `${minutes}m`;
+    return `${Math.floor(minutes / 60)}h`;
+  }, [post.createdAt]);
+
+  useEffect(() => {
+    let active = true;
+    const asset = post.media?.find((item) => item.mediaAsset.kind === "IMAGE" && item.mediaAsset.status === "READY");
+    if (!asset) {
+      setMediaUrl(null);
+      return;
+    }
+    fetchMediaPlayback(asset.mediaAsset.id)
+      .then(({ url }) => {
+        if (active) setMediaUrl(url.startsWith("/") ? `${new URL(getApiUrl()).origin}${url}` : url);
+      })
+      .catch((error: unknown) => {
+        if (active) onNotice(error instanceof Error ? error.message : "Could not load this image.");
+      });
+    return () => { active = false; };
+  }, [post.media, onNotice]);
+
+  const toggleLike = async () => {
+    const nextLiked = !liked;
+    setLiked(nextLiked);
+    setCount((value) => Math.max(0, value + (nextLiked ? 1 : -1)));
+    if (!authenticated || post.id.startsWith("demo-")) {
+      if (authenticated) onNotice("Sample post reaction is only a local preview.");
+      return;
+    }
+    try {
+      if (nextLiked) await updateReaction(post.id, "LOVE");
+      else await removeReaction(post.id);
+    } catch (error) {
+      setLiked(!nextLiked);
+      setCount((value) => Math.max(0, value + (nextLiked ? -1 : 1)));
+      onNotice(error instanceof Error ? error.message : "Could not update reaction.");
+    }
+  };
+
+  return (
+    <Animated.View entering={FadeInDown.delay(index * 70).duration(360)}>
+      <GlassSurface intensity={16} style={styles.postCard}>
+        <View style={styles.postHeader}>
+          <Avatar initials={initials} colors={colorset} size={42} />
+          <View style={styles.postAuthor}>
+            <View style={styles.authorNameRow}>
+              <Text style={styles.authorName}>{post.author.displayName}</Text>
+              {post.author.isVerified ? <Ionicons name="checkmark-circle" size={14} color={colors.cyan} /> : null}
+              <Text style={styles.authorHandle}>@{post.author.username}</Text>
+            </View>
+            <Text style={styles.postMeta}>{time} ago · <Ionicons name="earth-outline" size={10} color={colors.textQuiet} /> Public</Text>
+          </View>
+          <Pressable onPress={() => onNotice("More post actions are coming soon.")} hitSlop={9}><Ionicons name="ellipsis-horizontal" size={21} color={colors.textMuted} /></Pressable>
+        </View>
+        {post.caption ? <Text style={styles.postCaption}>{post.caption}</Text> : null}
+        <Pressable onPress={toggleLike} accessibilityLabel="React to this post">
+          {mediaUrl ? <Image source={{ uri: mediaUrl }} resizeMode="cover" style={imagePostArtworkStyle} /> : (
+            <LinearGradient colors={[...art.colors]} start={{ x: 0, y: 1 }} end={{ x: 1, y: 0 }} style={styles.postArtwork}>
+              <View style={styles.artHalo} />
+              <View style={styles.artShapeLarge} />
+              <View style={styles.artShapeSmall} />
+              <View style={styles.artworkTop}><Text style={styles.artworkLabel}>{art.label}</Text><Ionicons name="sparkles" size={14} color="rgba(255,255,255,0.82)" /></View>
+              <Text style={styles.artworkHeadline}>{art.line}</Text>
+              <View style={styles.artworkBottom}><Text style={styles.artworkTag}>{art.tag}</Text><Text style={styles.artworkSignature}>vyzu ✳</Text></View>
+            </LinearGradient>
+          )}
+        </Pressable>
+        <View style={styles.reactionSummary}>
+          <View style={styles.reactionFaces}><Text style={styles.reactionEmoji}>❤️</Text><Text style={[styles.reactionEmoji, { marginLeft: -4 }]}>✨</Text><Text style={[styles.reactionEmoji, { marginLeft: -4 }]}>🙌</Text></View>
+          <Text style={styles.summaryText}><Text style={styles.summaryStrong}>{count.toLocaleString()}</Text> good feelings</Text>
+          <Text style={[styles.summaryText, { marginLeft: "auto" }]}>{post._count?.comments ?? 0} replies</Text>
+        </View>
+        <View style={styles.postActions}>
+          <Pressable onPress={toggleLike} style={styles.postAction}><Ionicons name={liked ? "heart" : "heart-outline"} size={20} color={liked ? colors.rose : colors.textMuted} /><Text style={[styles.actionText, liked && { color: colors.rose }]}>Love</Text></Pressable>
+          <Pressable onPress={() => onComment(post)} style={styles.postAction}><Ionicons name="chatbubble-ellipses-outline" size={19} color={colors.textMuted} /><Text style={styles.actionText}>Reply</Text></Pressable>
+          <Pressable onPress={() => onNotice("Share sheet is coming soon.")} style={styles.postAction}><Ionicons name="paper-plane-outline" size={19} color={colors.textMuted} /><Text style={styles.actionText}>Send</Text></Pressable>
+          <Pressable onPress={() => setSaved((value) => !value)} style={styles.saveAction}><Ionicons name={saved ? "bookmark" : "bookmark-outline"} size={20} color={saved ? colors.violetLight : colors.textMuted} /></Pressable>
+        </View>
+        <View style={styles.quickReactions}>{reactions.map((reaction) => <Pressable key={reaction} onPress={() => { if (!liked) void toggleLike(); onNotice(`You sent ${reaction}`); }} style={styles.quickReaction}><Text style={styles.quickReactionText}>{reaction}</Text></Pressable>)}</View>
+      </GlassSurface>
+    </Animated.View>
+  );
+}
+
+export function HomeScreen({
+  user,
+  authenticated,
+  posts,
+  refreshing,
+  onRefresh,
+  onComment,
+  onNotice,
+  onCreate,
+  onInbox
+}: {
+  user: UserProfile | null;
+  authenticated: boolean;
+  posts: FeedPost[];
+  refreshing: boolean;
+  onRefresh: () => void;
+  onComment: (post: FeedPost) => void;
+  onNotice: (message: string) => void;
+  onCreate: () => void;
+  onInbox: () => void;
+}) {
+  const [searchOpen, setSearchOpen] = useState(false);
+  const [searchQuery, setSearchQuery] = useState("");
+  const { width } = useWindowDimensions();
+  const maxWidth = width > 800 ? 680 : 620;
+  const displayPosts = posts.length ? posts : authenticated ? [] : demoPosts;
+  const normalizedQuery = searchQuery.trim().toLocaleLowerCase();
+  const filteredPosts = normalizedQuery
+    ? displayPosts.filter((post) =>
+        [post.caption, post.author.displayName, post.author.username]
+          .some((value) => value?.toLocaleLowerCase().includes(normalizedQuery))
+      )
+    : displayPosts;
+  return (
+    <ScrollView style={styles.page} contentContainerStyle={[styles.pageContent, { maxWidth, paddingHorizontal: Math.max(10, Math.min(spacing.md, width * 0.05)) }]} showsVerticalScrollIndicator={false}>
+      <View style={styles.topBar}>
+        <BrandHeader subtitle={authenticated ? `Good to see you, ${user?.displayName.split(" ")[0] ?? "friend"}` : "A little more you, every day"} />
+        <View style={styles.topActions}>
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel={searchOpen ? "Close feed search" : "Search feed"}
+            onPress={() => {
+              setSearchOpen((open) => !open);
+              setSearchQuery("");
+            }}
+            style={styles.iconButton}
+          ><Ionicons name={searchOpen ? "close-outline" : "search-outline"} size={19} color={colors.text} /></Pressable>
+          <Pressable onPress={onInbox} style={styles.iconButton}><Ionicons name="paper-plane-outline" size={19} color={colors.text} /><View style={styles.notificationDot} /></Pressable>
+        </View>
+      </View>
+      {searchOpen ? (
+        <View style={styles.searchField}>
+          <Ionicons name="search-outline" size={17} color={colors.textQuiet} />
+          <TextInput
+            accessibilityLabel="Search posts and creators"
+            autoFocus
+            value={searchQuery}
+            onChangeText={setSearchQuery}
+            placeholder="Search posts and creators"
+            placeholderTextColor={colors.textQuiet}
+            returnKeyType="search"
+            autoCapitalize="none"
+            style={styles.searchInput}
+          />
+          {searchQuery ? <Pressable accessibilityLabel="Clear search" onPress={() => setSearchQuery("")} hitSlop={8}><Ionicons name="close-circle" size={17} color={colors.textQuiet} /></Pressable> : null}
+        </View>
+      ) : null}
+      {!authenticated ? (
+        <Pressable onPress={() => onNotice("This is a read-only preview. Sign in to connect your account.")} style={styles.previewBanner}>
+          <LinearGradient colors={["rgba(124,58,237,0.18)", "rgba(6,182,212,0.09)"]} style={StyleSheet.absoluteFill} />
+          <Ionicons name="sparkles" size={16} color={colors.violetLight} />
+          <Text style={styles.previewBannerText}>You’re exploring Vyzu <Text style={{ color: colors.textMuted }}>· sample stories & posts</Text></Text>
+          <Ionicons name="chevron-forward" size={15} color={colors.textQuiet} />
+        </Pressable>
+      ) : null}
+      <View style={styles.storySection}>
+        <SectionHeading title="Your circle" action="See all" onAction={() => onNotice("Your full story archive is coming soon.")} />
+        <StoryRail onStory={(name) => onNotice(`${name}’s story preview is coming soon.`)} />
+      </View>
+      <View style={styles.composerRow}>
+        <Avatar initials={user?.displayName?.slice(0, 1) ?? "Y"} colors={["#7C3AED", "#06B6D4"]} size={42} />
+        <Pressable onPress={onCreate} style={styles.composerInput}><Text style={styles.composerPlaceholder}>What’s on your mind?</Text><Ionicons name="image-outline" size={19} color={colors.green} /></Pressable>
+        <Pressable onPress={onCreate} style={styles.composerPlus}><Ionicons name="add" size={22} color="#FFFFFF" /></Pressable>
+      </View>
+      <View style={styles.feedFilterRow}>
+        <Text style={styles.feedLabel}>For you</Text>
+        <Pressable onPress={() => onNotice("Following feed selected.")} style={styles.followingFilter}><Ionicons name="people-outline" size={14} color={colors.textMuted} /><Text style={styles.followingText}>Following</Text></Pressable>
+        <Pressable onPress={onRefresh} style={styles.refreshButton}><Ionicons name="refresh-outline" size={16} color={refreshing ? colors.violetLight : colors.textQuiet} /></Pressable>
+      </View>
+      {filteredPosts.map((post, index) => <PostCard key={post.id} post={post} index={index} authenticated={authenticated} onComment={onComment} onNotice={onNotice} />)}
+      {normalizedQuery && !filteredPosts.length ? (
+        <View style={styles.emptyFeed}><Ionicons name="search-outline" size={25} color={colors.violetLight} /><Text style={styles.emptyFeedTitle}>No matches yet</Text><Text style={styles.emptyFeedCopy}>Try another post caption or creator name.</Text></View>
+      ) : null}
+      {authenticated && !displayPosts.length && !normalizedQuery ? (
+        <View style={styles.emptyFeed}><Ionicons name="leaf-outline" size={25} color={colors.violetLight} /><Text style={styles.emptyFeedTitle}>Room for your next moment</Text><Text style={styles.emptyFeedCopy}>Follow people you love, or share your first post.</Text><Pressable onPress={onCreate} style={styles.emptyFeedAction}><Text style={styles.emptyFeedActionText}>Create a post</Text><Ionicons name="arrow-forward" size={13} color={colors.violetLight} /></Pressable></View>
+      ) : null}
+      <GlassCard style={styles.memoryCard}>
+        <LinearGradient colors={["rgba(6,182,212,0.13)", "rgba(124,58,237,0.14)"]} style={StyleSheet.absoluteFill} />
+        <View style={styles.memoryIcon}><Ionicons name="time-outline" size={18} color={colors.cyan} /></View>
+        <View style={{ flex: 1 }}><Text style={styles.memoryTitle}>A little look back</Text><Text style={styles.memoryCopy}>Your memories and the moments you saved, all in one place.</Text></View>
+        <Ionicons name="chevron-forward" size={16} color={colors.textQuiet} />
+      </GlassCard>
+      <View style={{ height: 24 }} />
+    </ScrollView>
+  );
+}
+
+const styles = StyleSheet.create({
+  page: { flex: 1, backgroundColor: "transparent" },
+  pageContent: { width: "100%", alignSelf: "center", paddingHorizontal: spacing.md, paddingTop: 10, paddingBottom: 28, gap: 16 },
+  topBar: { flexDirection: "row", alignItems: "center", justifyContent: "space-between", paddingBottom: 6 },
+  topActions: { flexDirection: "row", gap: 9 },
+  iconButton: { width: 40, height: 40, borderRadius: 14, alignItems: "center", justifyContent: "center", backgroundColor: colors.surface, borderColor: colors.border, borderWidth: 1 },
+  searchField: { minHeight: 44, flexDirection: "row", alignItems: "center", gap: 9, paddingHorizontal: 13, borderRadius: 14, backgroundColor: colors.surface, borderWidth: 1, borderColor: colors.borderStrong },
+  searchInput: { flex: 1, color: colors.text, fontSize: 12, paddingVertical: 9, outlineWidth: 0 },
+  notificationDot: { position: "absolute", right: 9, top: 8, width: 7, height: 7, borderRadius: 4, backgroundColor: colors.rose, borderColor: colors.background, borderWidth: 1 },
+  previewBanner: { minHeight: 40, overflow: "hidden", borderWidth: 1, borderColor: "rgba(124,58,237,0.19)", borderRadius: 13, paddingHorizontal: 12, flexDirection: "row", alignItems: "center", gap: 8 },
+  previewBannerText: { flex: 1, color: colors.text, fontSize: 11, fontWeight: "600" },
+  storySection: { gap: 0 },
+  storyCard: { paddingVertical: 6, borderRadius: radius.md },
+  storyRail: { paddingHorizontal: 12, gap: 15 },
+  storyItem: { width: 62, alignItems: "center", gap: 5 },
+  storyRing: { width: 58, height: 58, borderRadius: 30, borderWidth: 2, alignItems: "center", justifyContent: "center" },
+  storyRingOwn: { borderColor: colors.borderStrong },
+  storyAdd: { position: "absolute", right: -1, bottom: 0, width: 19, height: 19, borderRadius: 10, borderWidth: 2, borderColor: colors.surface, backgroundColor: colors.violet, alignItems: "center", justifyContent: "center" },
+  storyName: { width: 66, color: colors.textMuted, fontSize: 9, textAlign: "center" },
+  composerRow: { flexDirection: "row", alignItems: "center", gap: 10 },
+  composerInput: { flex: 1, height: 46, borderRadius: 15, backgroundColor: colors.surface, borderWidth: 1, borderColor: colors.border, paddingHorizontal: 14, flexDirection: "row", justifyContent: "space-between", alignItems: "center" },
+  composerPlaceholder: { color: colors.textQuiet, fontSize: 12 },
+  composerPlus: { width: 42, height: 42, borderRadius: 15, alignItems: "center", justifyContent: "center", backgroundColor: colors.violet },
+  feedFilterRow: { flexDirection: "row", alignItems: "center", gap: 15, marginTop: 1 },
+  feedLabel: { color: colors.text, fontWeight: "700", fontSize: 15 },
+  followingFilter: { flexDirection: "row", alignItems: "center", gap: 5, marginLeft: 1 },
+  followingText: { color: colors.textMuted, fontSize: 11 },
+  refreshButton: { marginLeft: "auto", padding: 5 },
+  postCard: { padding: 15, borderRadius: radius.lg, marginBottom: 13 },
+  postHeader: { flexDirection: "row", alignItems: "center", gap: 10 },
+  postAuthor: { flex: 1 },
+  authorNameRow: { flexDirection: "row", alignItems: "center", gap: 5 },
+  authorName: { color: colors.text, fontWeight: "700", fontSize: 12 },
+  authorHandle: { color: colors.textQuiet, fontSize: 10, marginLeft: 2 },
+  postMeta: { color: colors.textQuiet, fontSize: 10, marginTop: 3 },
+  postCaption: { color: "#E4E4E7", fontSize: 12, lineHeight: 18, marginTop: 11, marginBottom: 12 },
+  postArtwork: { overflow: "hidden", height: 220, borderRadius: 18, padding: 18, justifyContent: "space-between" },
+  artHalo: { position: "absolute", width: 210, height: 210, borderRadius: 110, backgroundColor: "rgba(255,255,255,0.08)", right: -42, top: -32 },
+  artShapeLarge: { position: "absolute", width: 115, height: 165, borderRadius: 80, backgroundColor: "rgba(255,255,255,0.12)", right: 50, top: 32, transform: [{ rotate: "34deg" }] },
+  artShapeSmall: { position: "absolute", width: 64, height: 120, borderRadius: 42, backgroundColor: "rgba(6,182,212,0.28)", right: 102, top: 70, transform: [{ rotate: "-35deg" }] },
+  artworkTop: { flexDirection: "row", justifyContent: "space-between", alignItems: "center" },
+  artworkLabel: { color: "rgba(255,255,255,0.77)", fontSize: 8, fontWeight: "700", letterSpacing: 1.4 },
+  artworkHeadline: { color: "#FFFFFF", fontSize: 32, lineHeight: 34, fontWeight: "800", letterSpacing: -1.2, textShadowColor: "rgba(0,0,0,0.22)", textShadowRadius: 8 },
+  artworkBottom: { flexDirection: "row", justifyContent: "space-between", alignItems: "center" },
+  artworkTag: { color: "rgba(255,255,255,0.84)", fontSize: 8, letterSpacing: 1.3, fontWeight: "700" },
+  artworkSignature: { color: "rgba(255,255,255,0.85)", fontSize: 12, fontWeight: "800" },
+  reactionSummary: { flexDirection: "row", alignItems: "center", marginTop: 11 },
+  reactionFaces: { flexDirection: "row", marginRight: 7 },
+  reactionEmoji: { fontSize: 12, backgroundColor: colors.surfaceElevated, width: 19, height: 19, borderRadius: 10, textAlign: "center", overflow: "hidden", borderWidth: 1, borderColor: colors.surface },
+  summaryText: { color: colors.textQuiet, fontSize: 10 },
+  summaryStrong: { color: colors.textMuted, fontWeight: "700" },
+  postActions: { flexDirection: "row", alignItems: "center", borderTopWidth: 1, borderBottomWidth: 1, borderColor: colors.border, marginTop: 11, paddingVertical: 9 },
+  postAction: { flexDirection: "row", alignItems: "center", justifyContent: "center", gap: 6, flex: 1, paddingVertical: 4 },
+  actionText: { color: colors.textMuted, fontSize: 10, fontWeight: "600" },
+  saveAction: { width: 34, alignItems: "flex-end", paddingVertical: 3 },
+  quickReactions: { flexDirection: "row", justifyContent: "space-between", paddingTop: 9 },
+  quickReaction: { width: 37, height: 30, alignItems: "center", justifyContent: "center", borderRadius: 12, backgroundColor: "rgba(255,255,255,0.035)" },
+  quickReactionText: { fontSize: 15 },
+  memoryCard: { flexDirection: "row", alignItems: "center", gap: 12, padding: 14, overflow: "hidden" },
+  memoryIcon: { width: 38, height: 38, borderRadius: 13, backgroundColor: "rgba(6,182,212,0.11)", alignItems: "center", justifyContent: "center" },
+  memoryTitle: { color: colors.text, fontWeight: "700", fontSize: 12 },
+  memoryCopy: { color: colors.textMuted, fontSize: 10, marginTop: 4, lineHeight: 14 },
+  emptyFeed: { alignItems: "center", justifyContent: "center", padding: 28, borderRadius: radius.lg, borderWidth: 1, borderColor: colors.border, backgroundColor: colors.surface, gap: 8 },
+  emptyFeedTitle: { color: colors.text, fontSize: 13, fontWeight: "700", marginTop: 5 },
+  emptyFeedCopy: { color: colors.textMuted, fontSize: 10, textAlign: "center" },
+  emptyFeedAction: { flexDirection: "row", alignItems: "center", gap: 6, marginTop: 5 },
+  emptyFeedActionText: { color: colors.violetLight, fontSize: 10, fontWeight: "700" }
+});
