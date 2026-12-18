@@ -2,7 +2,10 @@ import AsyncStorage from "@react-native-async-storage/async-storage";
 import * as SecureStore from "expo-secure-store";
 import { Platform } from "react-native";
 
-const API_URL = (process.env.EXPO_PUBLIC_API_URL ?? "http://localhost:4100/v1").replace(/\/+$/, "");
+const RAW_API_URL = (process.env.EXPO_PUBLIC_API_URL ?? "http://localhost:4100/v1").replace(/\/+$/, "");
+// Accept both "https://host" and "https://host/v1" so deployments only need the origin.
+const API_URL = /\/v1$/i.test(RAW_API_URL) ? RAW_API_URL : `${RAW_API_URL}/v1`;
+const SLOW_REQUEST_MS = 2_000;
 const API_TIMEOUT_MS = 20_000;
 const MEDIA_UPLOAD_TIMEOUT_MS = 120_000;
 const REQUEST_TIMEOUT_MESSAGE = "Vyzu took too long to respond. Check your connection and try again.";
@@ -12,12 +15,45 @@ const GUEST_REEL_ID_KEY = "vyzu.guest-reel-id";
 let accessToken: string | null = null;
 let refreshToken: string | null = null;
 let guestReelId: string | null = null;
+let slowRequestCount = 0;
+const slowRequestListeners = new Set<(slow: boolean) => void>();
+
+/**
+ * Notifies subscribers whenever at least one API request has been pending for
+ * more than 2 seconds. Used to show the subtle "Waking up server…" cold-start pill.
+ */
+export function subscribeSlowRequests(listener: (slow: boolean) => void) {
+  slowRequestListeners.add(listener);
+  listener(slowRequestCount > 0);
+  return () => {
+    slowRequestListeners.delete(listener);
+  };
+}
+
+function emitSlowRequests() {
+  const slow = slowRequestCount > 0;
+  slowRequestListeners.forEach((listener) => {
+    try {
+      listener(slow);
+    } catch {
+      // Listener failures must never affect requests.
+    }
+  });
+}
+
+export interface E2eePublicKeyJwk {
+  kty: "EC";
+  crv: "P-256";
+  x: string;
+  y: string;
+}
 
 export interface UserProfile {
   id: string;
   username: string;
   displayName: string;
   bio?: string | null;
+  e2eePublicKey?: E2eePublicKeyJwk | null;
 }
 
 export interface AuthResult {
@@ -43,6 +79,7 @@ export interface FeedPost {
     reposts?: number;
   };
   createdAt: string;
+  isAiGenerated?: boolean;
   media?: Array<{
     mediaAsset: {
       id: string;
@@ -70,6 +107,7 @@ export interface InboxMessage {
   kind: string;
   source?: InboxSource;
   expiresAt?: string | null;
+  topic?: string | null;
   sender?: InboxContact;
   reactions?: Array<{ userId: string; emoji: string }>;
   media?: Array<{ mediaAsset: { id: string; kind: string; status: string } }>;
@@ -81,6 +119,8 @@ export interface ConversationSummary {
   kind: "DIRECT" | "GROUP";
   source?: InboxSource;
   vanishMode?: boolean;
+  requestState?: "PENDING" | "ACCEPTED" | "BLOCKED";
+  createdById?: string;
   unreadCount?: number;
   createdAt?: string;
   updatedAt?: string;
@@ -88,7 +128,7 @@ export interface ConversationSummary {
     userId: string;
     lastReadAt?: string | null;
     joinedAt?: string;
-    user: UserProfile & { avatar?: unknown; avatarUrl?: string | null };
+    user: UserProfile & { avatar?: unknown; avatarUrl?: string | null; e2eePublicKey?: E2eePublicKeyJwk | null };
   }>;
   messages: InboxMessage[];
 }
@@ -355,6 +395,12 @@ async function fetchWithTimeout(
 ) {
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(), timeoutMs);
+  let markedSlow = false;
+  const slowTimer = setTimeout(() => {
+    markedSlow = true;
+    slowRequestCount += 1;
+    emitSlowRequests();
+  }, SLOW_REQUEST_MS);
   try {
     return await fetch(input, { ...init, signal: controller.signal });
   } catch (error) {
@@ -362,6 +408,11 @@ async function fetchWithTimeout(
     throw error;
   } finally {
     clearTimeout(timeout);
+    clearTimeout(slowTimer);
+    if (markedSlow) {
+      slowRequestCount = Math.max(0, slowRequestCount - 1);
+      emitSlowRequests();
+    }
   }
 }
 
@@ -505,11 +556,43 @@ export async function fetchMessages(conversationId: string) {
   );
 }
 
-export async function sendMessage(conversationId: string, body: string) {
+export async function sendMessage(
+  conversationId: string,
+  body: string,
+  options: { topic?: string | null; silent?: boolean } = {}
+) {
   return request<{ message: InboxMessage }>(
     `/inbox/conversations/${encodeURIComponent(conversationId)}/messages`,
-    { method: "POST", body: JSON.stringify({ body }) }
+    {
+      method: "POST",
+      body: JSON.stringify({
+        body,
+        ...(options.topic ? { topic: options.topic } : {}),
+        ...(options.silent ? { silent: true } : {})
+      })
+    }
   );
+}
+
+export async function acceptConversationRequest(conversationId: string) {
+  return request<{ conversation: ConversationSummary }>(
+    `/inbox/conversations/${encodeURIComponent(conversationId)}/accept`,
+    { method: "POST", body: JSON.stringify({}) }
+  );
+}
+
+export async function blockConversationRequest(conversationId: string) {
+  return request<{ blocked: boolean }>(
+    `/inbox/conversations/${encodeURIComponent(conversationId)}/block`,
+    { method: "POST", body: JSON.stringify({}) }
+  );
+}
+
+export async function saveE2eePublicKey(publicKey: E2eePublicKeyJwk) {
+  return request<{ ok: boolean }>("/auth/me/e2ee-key", {
+    method: "PUT",
+    body: JSON.stringify(publicKey)
+  });
 }
 
 export async function fetchInboxIntegrations() {

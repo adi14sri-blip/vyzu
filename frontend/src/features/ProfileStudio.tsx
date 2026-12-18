@@ -124,9 +124,10 @@ function ProfileStat({ count, label }: { count: string; label: string }) {
 }
 
 function MetricCard({ icon, label, value, trend, tone }: { icon: "eye-outline" | "time-outline" | "play-skip-forward-outline" | "cash-outline"; label: string; value: string; trend: string; tone: string }) {
+  const tint = tone === colors.cyan ? "rgba(6,182,212,0.12)" : tone === colors.green ? "rgba(52,211,153,0.12)" : tone === colors.amber ? "rgba(251,191,36,0.12)" : "rgba(124,58,237,0.12)";
   return (
     <View style={styles.metricCard}>
-      <View style={[styles.metricIcon, { backgroundColor: `${tone}1E` }]}>
+      <View style={[styles.metricIcon, { backgroundColor: tint }]}>
         <Ionicons name={icon} size={16} color={tone} />
       </View>
       <Text style={styles.metricLabel}>{label}</Text>

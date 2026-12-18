@@ -180,8 +180,10 @@ export function Pill({
   tone?: "violet" | "cyan" | "green";
 }) {
   const tint = tone === "cyan" ? colors.cyan : tone === "green" ? colors.green : colors.violetLight;
+  const tintBg = tone === "cyan" ? "rgba(6,182,212,0.13)" : tone === "green" ? "rgba(52,211,153,0.13)" : "rgba(167,139,250,0.13)";
+  const tintBorder = tone === "cyan" ? "rgba(6,182,212,0.34)" : tone === "green" ? "rgba(52,211,153,0.34)" : "rgba(167,139,250,0.34)";
   return (
-    <Pressable onPress={onPress} style={[styles.pill, active && { backgroundColor: `${tint}22`, borderColor: `${tint}55` }]}>
+    <Pressable onPress={onPress} style={[styles.pill, active && { backgroundColor: tintBg, borderColor: tintBorder }]}>
       <Text style={[styles.pillText, active && { color: tint }]}>{label}</Text>
     </Pressable>
   );
