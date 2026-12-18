@@ -89,6 +89,17 @@ For a physical device, set `EXPO_PUBLIC_API_URL` in `frontend/.env` to your comp
 - **Guest Reels preview** — people can watch Reels without an account, capped at **20 distinct reels** per guest (enforced server-side in Redis, 30-day TTL). Rewatching does not consume quota; the 21st distinct reel requires sign-in.
 - **Social core** — Firebase email/password sign-in with Vyzu API sessions, feed, posts, reactions, comments, stories, live rooms with realtime chat, Hub (groups, listings, events), and profile.
 
+## Deploying to Render
+
+The deployed service uses the repository root with:
+
+- **Build command:** `npm install --include=dev && npm run build && npm run db:deploy` — installs build-time dev dependencies (TypeScript, `@types/*`), generates the Prisma client, compiles the backend, and applies pending migrations.
+- **Start command:** `npm run start`
+- **Health check path:** `/v1/health`
+- **Environment variables:** `NODE_ENV=production`, `DATABASE_URL` (PostgreSQL), `REDIS_URL` (Render Key Value / Redis), `JWT_ACCESS_SECRET`, `OTP_HASH_SECRET`, and `WEB_ORIGIN` (the public client origin). `S3_*`, SMTP, and Inbox integration variables are optional; without S3, media uploads are unavailable.
+
+`NODE_ENV=production` makes `npm install` skip devDependencies, so always pass `--include=dev` in the build command or `tsc` and the `@types/*` packages will be missing.
+
 ## Environment & security
 
 - Copy `.env.example` to `.env` at the repository root. The backend loads it from there; a Rocket.Chat token generated from the Inbox UI is persisted back to `.env` with `0600` permissions.
