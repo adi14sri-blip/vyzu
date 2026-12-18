@@ -17,6 +17,7 @@ import { AppButton, Avatar, BrandHeader, GlassCard, GlassSurface, SectionHeading
 import { demoPeople, demoPosts } from "./demo-data";
 import type { FeedPost, UserProfile } from "../services/api";
 import { fetchMediaPlayback, getApiUrl, removeReaction, updateReaction } from "../services/api";
+import { usePreferences } from "../services/preferences";
 import { colors, radius, spacing } from "../theme/tokens";
 
 const postArts = [
@@ -26,9 +27,9 @@ const postArts = [
 ] as const;
 const reactions = ["❤️", "🥰", "👏", "😂", "✨", "🙌"];
 const imagePostArtworkStyle: ImageStyle = {
-  height: 220,
-  borderRadius: 18,
-  padding: 18,
+  height: 188,
+  borderRadius: 16,
+  padding: 16,
   justifyContent: "space-between",
   overflow: "hidden"
 };
@@ -68,6 +69,7 @@ function PostCard({
   const [saved, setSaved] = useState(false);
   const [count, setCount] = useState(post._count?.reactions ?? 0);
   const [mediaUrl, setMediaUrl] = useState<string | null>(null);
+  const { prefs } = usePreferences();
   const art = postArts[index % postArts.length]!;
   const initials = post.author.displayName.split(" ").map((name) => name[0]).join("").slice(0, 2).toUpperCase();
   const colorset = index % 3 === 0 ? ["#7C3AED", "#EC4899"] as const : index % 3 === 1 ? ["#0891B2", "#2563EB"] as const : ["#F97316", "#E11D48"] as const;
@@ -123,11 +125,19 @@ function PostCard({
               {post.author.isVerified ? <Ionicons name="checkmark-circle" size={14} color={colors.cyan} /> : null}
               <Text style={styles.authorHandle}>@{post.author.username}</Text>
             </View>
-            <Text style={styles.postMeta}>{time} ago · <Ionicons name="earth-outline" size={10} color={colors.textQuiet} /> Public</Text>
+            <View style={styles.postMetaRow}>
+              <Text style={styles.postMeta}>{time} ago · <Ionicons name="earth-outline" size={10} color={colors.textQuiet} /> Public</Text>
+              {post.isAiGenerated ? (
+                <View style={styles.aiBadge} accessibilityLabel="AI-generated content">
+                  <Ionicons name="sparkles-outline" size={9} color={colors.cyan} />
+                  <Text style={styles.aiBadgeText}>AI-generated</Text>
+                </View>
+              ) : null}
+            </View>
           </View>
           <Pressable onPress={() => onNotice("More post actions are coming soon.")} hitSlop={9}><Ionicons name="ellipsis-horizontal" size={21} color={colors.textMuted} /></Pressable>
         </View>
-        {post.caption ? <Text style={styles.postCaption}>{post.caption}</Text> : null}
+        {post.caption ? <Text style={[styles.postCaption, { fontSize: prefs.fontSize, lineHeight: Math.round(prefs.fontSize * 1.5) }]}>{post.caption}</Text> : null}
         <Pressable onPress={toggleLike} accessibilityLabel="React to this post">
           {mediaUrl ? <Image source={{ uri: mediaUrl }} resizeMode="cover" style={imagePostArtworkStyle} /> : (
             <LinearGradient colors={[...art.colors]} start={{ x: 0, y: 1 }} end={{ x: 1, y: 0 }} style={styles.postArtwork}>
@@ -166,7 +176,8 @@ export function HomeScreen({
   onComment,
   onNotice,
   onCreate,
-  onInbox
+  onInbox,
+  onOpenSettings
 }: {
   user: UserProfile | null;
   authenticated: boolean;
@@ -177,12 +188,18 @@ export function HomeScreen({
   onNotice: (message: string) => void;
   onCreate: () => void;
   onInbox: () => void;
+  onOpenSettings: () => void;
 }) {
   const [searchOpen, setSearchOpen] = useState(false);
   const [searchQuery, setSearchQuery] = useState("");
+  const [feedFilter, setFeedFilter] = useState<"following" | "close" | "topics">("following");
+  const { prefs } = usePreferences();
   const { width } = useWindowDimensions();
   const maxWidth = width > 800 ? 680 : 620;
-  const displayPosts = posts.length ? posts : authenticated ? [] : demoPosts;
+  const basePosts = posts.length ? posts : authenticated ? [] : demoPosts;
+  const displayPosts = feedFilter === "topics"
+    ? basePosts.filter((post) => /#\w+/.test(post.caption ?? ""))
+    : basePosts;
   const normalizedQuery = searchQuery.trim().toLocaleLowerCase();
   const filteredPosts = normalizedQuery
     ? displayPosts.filter((post) =>
@@ -191,7 +208,7 @@ export function HomeScreen({
       )
     : displayPosts;
   return (
-    <ScrollView style={styles.page} contentContainerStyle={[styles.pageContent, { maxWidth, paddingHorizontal: Math.max(10, Math.min(spacing.md, width * 0.05)) }]} showsVerticalScrollIndicator={false}>
+    <ScrollView style={styles.page} contentContainerStyle={[styles.pageContent, { maxWidth, gap: prefs.density === "compact" ? 11 : prefs.density === "airy" ? 20 : 15, paddingHorizontal: Math.max(10, Math.min(spacing.md, width * 0.05)) }]} showsVerticalScrollIndicator={false}>
       <View style={styles.topBar}>
         <BrandHeader subtitle={authenticated ? `Good to see you, ${user?.displayName.split(" ")[0] ?? "friend"}` : "A little more you, every day"} />
         <View style={styles.topActions}>
@@ -205,6 +222,7 @@ export function HomeScreen({
             style={styles.iconButton}
           ><Ionicons name={searchOpen ? "close-outline" : "search-outline"} size={19} color={colors.text} /></Pressable>
           <Pressable onPress={onInbox} style={styles.iconButton}><Ionicons name="paper-plane-outline" size={19} color={colors.text} /><View style={styles.notificationDot} /></Pressable>
+          <Pressable onPress={onOpenSettings} style={styles.iconButton} accessibilityLabel="Open Comfort & Privacy settings"><Ionicons name="options-outline" size={19} color={colors.text} /></Pressable>
         </View>
       </View>
       {searchOpen ? (
@@ -242,15 +260,38 @@ export function HomeScreen({
         <Pressable onPress={onCreate} style={styles.composerPlus}><Ionicons name="add" size={22} color="#FFFFFF" /></Pressable>
       </View>
       <View style={styles.feedFilterRow}>
-        <Text style={styles.feedLabel}>For you</Text>
-        <Pressable onPress={() => onNotice("Following feed selected.")} style={styles.followingFilter}><Ionicons name="people-outline" size={14} color={colors.textMuted} /><Text style={styles.followingText}>Following</Text></Pressable>
-        <Pressable onPress={onRefresh} style={styles.refreshButton}><Ionicons name="refresh-outline" size={16} color={refreshing ? colors.violetLight : colors.textQuiet} /></Pressable>
+        {([
+          { id: "following" as const, label: "Following", icon: "people-outline" as const },
+          { id: "close" as const, label: "Close Friends", icon: "heart-outline" as const },
+          { id: "topics" as const, label: "Topics", icon: "pricetags-outline" as const }
+        ]).map((item) => {
+          const active = feedFilter === item.id;
+          return (
+            <Pressable
+              key={item.id}
+              onPress={() => {
+                setFeedFilter(item.id);
+                if (item.id === "close") onNotice("Close Friends shows posts shared with your inner circle. Follow people to fill it up.");
+              }}
+              style={[styles.feedChip, active && styles.feedChipActive]}
+              accessibilityRole="button"
+              accessibilityState={{ selected: active }}
+            >
+              <Ionicons name={item.icon} size={12} color={active ? colors.violetLight : colors.textMuted} />
+              <Text style={[styles.feedChipText, active && { color: colors.text }]}>{item.label}</Text>
+            </Pressable>
+          );
+        })}
+        <Pressable onPress={onRefresh} style={styles.refreshButton} accessibilityLabel="Refresh feed"><Ionicons name="refresh-outline" size={16} color={refreshing ? colors.violetLight : colors.textQuiet} /></Pressable>
       </View>
       {filteredPosts.map((post, index) => <PostCard key={post.id} post={post} index={index} authenticated={authenticated} onComment={onComment} onNotice={onNotice} />)}
       {normalizedQuery && !filteredPosts.length ? (
         <View style={styles.emptyFeed}><Ionicons name="search-outline" size={25} color={colors.violetLight} /><Text style={styles.emptyFeedTitle}>No matches yet</Text><Text style={styles.emptyFeedCopy}>Try another post caption or creator name.</Text></View>
       ) : null}
-      {authenticated && !displayPosts.length && !normalizedQuery ? (
+      {feedFilter === "topics" && basePosts.length > 0 && !displayPosts.length && !normalizedQuery ? (
+        <View style={styles.emptyFeed}><Ionicons name="pricetags-outline" size={25} color={colors.violetLight} /><Text style={styles.emptyFeedTitle}>No topic posts yet</Text><Text style={styles.emptyFeedCopy}>Add a #topic to your next post and it will show up here.</Text></View>
+      ) : null}
+      {authenticated && !displayPosts.length && !normalizedQuery && feedFilter !== "topics" ? (
         <View style={styles.emptyFeed}><Ionicons name="leaf-outline" size={25} color={colors.violetLight} /><Text style={styles.emptyFeedTitle}>Room for your next moment</Text><Text style={styles.emptyFeedCopy}>Follow people you love, or share your first post.</Text><Pressable onPress={onCreate} style={styles.emptyFeedAction}><Text style={styles.emptyFeedActionText}>Create a post</Text><Ionicons name="arrow-forward" size={13} color={colors.violetLight} /></Pressable></View>
       ) : null}
       <GlassCard style={styles.memoryCard}>
@@ -266,7 +307,7 @@ export function HomeScreen({
 
 const styles = StyleSheet.create({
   page: { flex: 1, backgroundColor: "transparent" },
-  pageContent: { width: "100%", alignSelf: "center", paddingHorizontal: spacing.md, paddingTop: 10, paddingBottom: 28, gap: 16 },
+  pageContent: { width: "100%", alignSelf: "center", paddingHorizontal: spacing.md, paddingTop: 10, paddingBottom: 28, gap: 15 },
   topBar: { flexDirection: "row", alignItems: "center", justifyContent: "space-between", paddingBottom: 6 },
   topActions: { flexDirection: "row", gap: 9 },
   iconButton: { width: 40, height: 40, borderRadius: 14, alignItems: "center", justifyContent: "center", backgroundColor: colors.surface, borderColor: colors.border, borderWidth: 1 },
@@ -287,20 +328,23 @@ const styles = StyleSheet.create({
   composerInput: { flex: 1, height: 46, borderRadius: 15, backgroundColor: colors.surface, borderWidth: 1, borderColor: colors.border, paddingHorizontal: 14, flexDirection: "row", justifyContent: "space-between", alignItems: "center" },
   composerPlaceholder: { color: colors.textQuiet, fontSize: 12 },
   composerPlus: { width: 42, height: 42, borderRadius: 15, alignItems: "center", justifyContent: "center", backgroundColor: colors.violet },
-  feedFilterRow: { flexDirection: "row", alignItems: "center", gap: 15, marginTop: 1 },
-  feedLabel: { color: colors.text, fontWeight: "700", fontSize: 15 },
-  followingFilter: { flexDirection: "row", alignItems: "center", gap: 5, marginLeft: 1 },
-  followingText: { color: colors.textMuted, fontSize: 11 },
+  feedFilterRow: { flexDirection: "row", alignItems: "center", gap: 6, marginTop: 1 },
+  feedChip: { flexDirection: "row", alignItems: "center", gap: 5, paddingHorizontal: 10, height: 31, borderRadius: 99, backgroundColor: colors.surface, borderWidth: 1, borderColor: colors.border },
+  feedChipActive: { backgroundColor: "rgba(124,58,237,0.16)", borderColor: "rgba(167,139,250,0.42)" },
+  feedChipText: { color: colors.textMuted, fontSize: 10, fontWeight: "700" },
   refreshButton: { marginLeft: "auto", padding: 5 },
-  postCard: { padding: 15, borderRadius: radius.lg, marginBottom: 13 },
+  postMetaRow: { flexDirection: "row", alignItems: "center", gap: 6, marginTop: 3, flexWrap: "wrap" },
+  aiBadge: { flexDirection: "row", alignItems: "center", gap: 3, paddingHorizontal: 6, paddingVertical: 2, borderRadius: 99, backgroundColor: "rgba(6,182,212,0.10)", borderWidth: 1, borderColor: "rgba(6,182,212,0.24)" },
+  aiBadgeText: { color: colors.cyan, fontSize: 8, fontWeight: "700", letterSpacing: 0.2 },
+  postCard: { padding: 13, borderRadius: radius.lg, marginBottom: 11 },
   postHeader: { flexDirection: "row", alignItems: "center", gap: 10 },
   postAuthor: { flex: 1 },
   authorNameRow: { flexDirection: "row", alignItems: "center", gap: 5 },
   authorName: { color: colors.text, fontWeight: "700", fontSize: 12 },
   authorHandle: { color: colors.textQuiet, fontSize: 10, marginLeft: 2 },
-  postMeta: { color: colors.textQuiet, fontSize: 10, marginTop: 3 },
-  postCaption: { color: "#E4E4E7", fontSize: 12, lineHeight: 18, marginTop: 11, marginBottom: 12 },
-  postArtwork: { overflow: "hidden", height: 220, borderRadius: 18, padding: 18, justifyContent: "space-between" },
+  postMeta: { color: colors.textQuiet, fontSize: 10, marginTop: 0 },
+  postCaption: { color: colors.text, fontSize: 14, lineHeight: 21, marginTop: 9, marginBottom: 10, opacity: 0.92 },
+  postArtwork: { overflow: "hidden", height: 188, borderRadius: 16, padding: 16, justifyContent: "space-between" },
   artHalo: { position: "absolute", width: 210, height: 210, borderRadius: 110, backgroundColor: "rgba(255,255,255,0.08)", right: -42, top: -32 },
   artShapeLarge: { position: "absolute", width: 115, height: 165, borderRadius: 80, backgroundColor: "rgba(255,255,255,0.12)", right: 50, top: 32, transform: [{ rotate: "34deg" }] },
   artShapeSmall: { position: "absolute", width: 64, height: 120, borderRadius: 42, backgroundColor: "rgba(6,182,212,0.28)", right: 102, top: 70, transform: [{ rotate: "-35deg" }] },

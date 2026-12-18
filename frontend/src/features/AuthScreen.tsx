@@ -269,8 +269,15 @@ export function AuthScreen({
                 <View style={styles.fields}>
                   {mode === "signup" ? (
                     <>
-                      <Field label="Your name" icon={<Ionicons name="person-outline" size={17} color={colors.textMuted} />} value={displayName} onChangeText={setDisplayName} textContentType="name" autoCapitalize="words" />
-                      <Field label="Username" icon={<Text style={styles.atSymbol}>@</Text>} value={username} onChangeText={setUsername} autoCapitalize="none" autoCorrect={false} />
+                      <View style={[styles.nameRow, isCompact && styles.nameRowCompact]}>
+                        <View style={styles.nameField}>
+                          <Field label="Your name" icon={<Ionicons name="person-outline" size={17} color={colors.textMuted} />} value={displayName} onChangeText={setDisplayName} textContentType="name" autoCapitalize="words" />
+                        </View>
+                        <View style={styles.nameField}>
+                          <Field label="@username" icon={<Text style={styles.atSymbol}>@</Text>} value={username} onChangeText={setUsername} autoCapitalize="none" autoCorrect={false} />
+                        </View>
+                      </View>
+                      <Text style={styles.privacyHint}>Your @username is your public identity everywhere. Phone number stays private unless you choose to share it.</Text>
                     </>
                   ) : null}
                   <Field label="Email address" icon={<Ionicons name="mail-outline" size={17} color={colors.textMuted} />} value={email} onChangeText={setEmail} keyboardType="email-address" textContentType="emailAddress" autoComplete="email" />
@@ -385,6 +392,10 @@ const styles = StyleSheet.create({
   modeText: { color: colors.textQuiet, fontSize: 12, fontWeight: "600" },
   modeTextActive: { color: colors.text },
   fields: { gap: 11 },
+  nameRow: { flexDirection: "row", alignItems: "flex-start", gap: 10 },
+  nameRowCompact: { flexDirection: "column", alignItems: "stretch" },
+  nameField: { flex: 1, minWidth: 0 },
+  privacyHint: { color: colors.textQuiet, fontSize: 9.5, lineHeight: 14, marginTop: -3, paddingHorizontal: 2 },
   atSymbol: { color: colors.textMuted, fontWeight: "700" },
   eyeToggle: { position: "absolute", right: 14, top: 21, zIndex: 2 },
   strengthWrap: { marginTop: -4, gap: 6 },

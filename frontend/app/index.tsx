@@ -1,5 +1,6 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import {
+  ActivityIndicator,
   KeyboardAvoidingView,
   Modal,
   Platform,
@@ -24,6 +25,8 @@ import { ReelsScreen } from "../src/features/ReelsScreen";
 import { CreateSheet } from "../src/features/CreateSheet";
 import { HubScreen } from "../src/features/HubScreen";
 import { InboxProfileScreen } from "../src/features/InboxProfileScreen";
+import { SettingsScreen } from "../src/features/SettingsScreen";
+import { usePreferences } from "../src/services/preferences";
 import { firebaseAuth, reload as reloadFirebaseUser, signOut as signOutFirebaseUser } from "../src/services/firebase-auth";
 import {
   clearTokens,
@@ -33,6 +36,7 @@ import {
   restoreTokens,
   storeTokens,
   createComment,
+  subscribeSlowRequests,
   type FeedPost,
   type UserProfile
 } from "../src/services/api";
@@ -62,6 +66,9 @@ export default function AppIndex() {
   const [commentBusy, setCommentBusy] = useState(false);
   const [notice, setNotice] = useState("");
   const [celebrating, setCelebrating] = useState(false);
+  const [settingsOpen, setSettingsOpen] = useState(false);
+  const [slowApi, setSlowApi] = useState(false);
+  const { prefs } = usePreferences();
   const { width, height } = useWindowDimensions();
   const insets = useSafeAreaInsets();
   const isDesktop = width >= 980;
@@ -69,6 +76,18 @@ export default function AppIndex() {
   const notify = useCallback((message: string) => {
     setNotice(message);
   }, []);
+
+  useEffect(() => subscribeSlowRequests(setSlowApi), []);
+
+  const visibleTabs = useMemo(
+    () => tabs.filter((item) => !(item.name === "Reels" && prefs.hiddenTabs.reels) && !(item.name === "Hub" && prefs.hiddenTabs.hub)),
+    [prefs.hiddenTabs.reels, prefs.hiddenTabs.hub]
+  );
+
+  // If a tab is hidden from Settings while active, gently return to Home.
+  useEffect(() => {
+    if ((tab === "Reels" && prefs.hiddenTabs.reels) || (tab === "Hub" && prefs.hiddenTabs.hub)) setTab("Home");
+  }, [prefs.hiddenTabs.hub, prefs.hiddenTabs.reels, tab]);
 
   useEffect(() => {
     let active = true;
@@ -176,11 +195,16 @@ export default function AppIndex() {
       <>
         <AuthScreen onPreview={() => { setAuthenticated(false); setUser(null); setPhase("app"); }} onAuthenticated={handleAuthenticated} />
         {celebrating ? <Celebration /> : null}
+        <SlowServerNotice visible={slowApi} />
       </>
     );
   }
 
   const selectTab = (next: Tab) => {
+    if ((next === "Reels" && prefs.hiddenTabs.reels) || (next === "Hub" && prefs.hiddenTabs.hub)) {
+      setNotice("That tab is hidden. Turn it back on in Settings → Comfort & Privacy Lab.");
+      return;
+    }
     if (next === "Create") {
       if (Platform.OS !== "web") void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
       setCreateMode("Post");
@@ -197,18 +221,20 @@ export default function AppIndex() {
         <LinearGradient colors={["rgba(6,182,212,0.12)", "rgba(6,182,212,0.02)", "transparent"]} style={[styles.ambientCyan, isCompactViewport && { width, height: width, right: 0 }]} />
       </View>
       <View style={styles.appFrame}>
-        {isDesktop ? <SideNav activeTab={tab} onSelect={selectTab} user={user} authenticated={authenticated} onSignIn={() => setPhase("auth")} /> : null}
+        {isDesktop ? <SideNav tabs={visibleTabs} activeTab={tab} onSelect={selectTab} user={user} authenticated={authenticated} onSignIn={() => setPhase("auth")} onOpenSettings={() => setSettingsOpen(true)} /> : null}
         <View style={styles.mobileMain}>
           <View style={styles.screen}>
-            {tab === "Home" ? <HomeScreen user={user} authenticated={authenticated} posts={posts} refreshing={feedLoading} onRefresh={refreshFeed} onComment={setCommentPost} onNotice={notify} onCreate={() => setCreateVisible(true)} onInbox={() => setTab("Inbox")} /> : null}
-            {tab === "Reels" ? <ReelsScreen onNotice={notify} authenticated={authenticated} user={user} onSignIn={() => setPhase("auth")} onCreateReel={() => { setCreateMode("Reel"); setCreateVisible(true); }} onReelsCountChange={setReelCount} /> : null}
+            {tab === "Home" ? <HomeScreen user={user} authenticated={authenticated} posts={posts} refreshing={feedLoading} onRefresh={refreshFeed} onComment={setCommentPost} onNotice={notify} onCreate={() => setCreateVisible(true)} onInbox={() => setTab("Inbox")} onOpenSettings={() => setSettingsOpen(true)} /> : null}
+            {tab === "Reels" ? <ReelsScreen onNotice={notify} authenticated={authenticated} user={user} onSignIn={() => setPhase("auth")} onCreateReel={() => { setCreateMode("Reel"); setCreateVisible(true); }} onReelsCountChange={setReelCount} onOpenSettings={() => setSettingsOpen(true)} /> : null}
             {tab === "Hub" ? <HubScreen onNotice={notify} /> : null}
-            {tab === "Inbox" ? <InboxProfileScreen user={user} authenticated={authenticated} onNotice={notify} onSignOut={() => { void signOut(); }} onSignIn={() => setPhase("auth")} /> : null}
+            {tab === "Inbox" ? <InboxProfileScreen user={user} authenticated={authenticated} onNotice={notify} onSignOut={() => { void signOut(); }} onSignIn={() => setPhase("auth")} onOpenSettings={() => setSettingsOpen(true)} /> : null}
           </View>
-          {!isDesktop ? <BottomNav activeTab={tab} onSelect={selectTab} bottomInset={Math.max(insets.bottom, 4)} /> : null}
+          {!isDesktop ? <BottomNav tabs={visibleTabs} activeTab={tab} onSelect={selectTab} bottomInset={Math.max(insets.bottom, 4)} /> : null}
         </View>
       </View>
+      <SlowServerNotice visible={slowApi} />
       {notice ? <Animated.View entering={FadeIn.duration(180)} exiting={FadeOut.duration(180)} accessibilityRole="alert" style={[styles.toast, isDesktop && styles.toastDesktop]}><Ionicons name="sparkles" size={15} color={colors.cyan} /><Text style={styles.toastText}>{notice}</Text><Pressable onPress={() => setNotice("")} hitSlop={8}><Ionicons name="close" size={15} color={colors.textMuted} /></Pressable></Animated.View> : null}
+      <SettingsScreen visible={settingsOpen} onClose={() => setSettingsOpen(false)} onNotice={notify} user={user} authenticated={authenticated} />
       <CreateSheet visible={createVisible} authenticated={authenticated} initialMode={createMode} reelCount={reelCount} onClose={() => setCreateVisible(false)} onNotice={notify} onPublished={(post) => { setPosts((current) => [post, ...current]); if (post.kind === "VIDEO") { setReelCount((count) => count + 1); setTab("Reels"); } else { setTab("Home"); } }} onSignIn={() => setPhase("auth")} />
       <Modal visible={Boolean(commentPost)} transparent animationType="slide" onRequestClose={() => setCommentPost(null)} statusBarTranslucent>
         <KeyboardAvoidingView behavior={Platform.OS === "ios" ? "padding" : undefined} style={styles.modalOverlay}>
@@ -225,7 +251,17 @@ export default function AppIndex() {
   );
 }
 
-function BottomNav({ activeTab, onSelect, bottomInset }: { activeTab: Tab; onSelect: (tab: Tab) => void; bottomInset: number }) {
+function SlowServerNotice({ visible }: { visible: boolean }) {
+  if (!visible) return null;
+  return (
+    <Animated.View entering={FadeIn.duration(240)} exiting={FadeOut.duration(240)} pointerEvents="none" accessibilityRole="alert" style={styles.wakingPill}>
+      <ActivityIndicator size="small" color={colors.cyan} />
+      <Text style={styles.wakingText}>Waking up server…</Text>
+    </Animated.View>
+  );
+}
+
+function BottomNav({ tabs, activeTab, onSelect, bottomInset }: { tabs: Array<{ name: Tab; icon: "home-outline" | "play-circle-outline" | "add" | "compass-outline" | "chatbubbles-outline"; activeIcon: "home" | "play-circle" | "add" | "compass" | "chatbubbles" }>; activeTab: Tab; onSelect: (tab: Tab) => void; bottomInset: number }) {
   const [pressed, setPressed] = useState<Tab | null>(null);
   return (
     <GlassSurface intensity={36} style={StyleSheet.flatten([styles.bottomNav, { height: 68 + bottomInset, paddingBottom: bottomInset }])}>
@@ -244,14 +280,16 @@ function BottomNav({ activeTab, onSelect, bottomInset }: { activeTab: Tab; onSel
   );
 }
 
-function SideNav({ activeTab, onSelect, user, authenticated, onSignIn }: { activeTab: Tab; onSelect: (tab: Tab) => void; user: UserProfile | null; authenticated: boolean; onSignIn: () => void }) {
+function SideNav({ tabs, activeTab, onSelect, user, authenticated, onSignIn, onOpenSettings }: { tabs: Array<{ name: Tab; icon: "home-outline" | "play-circle-outline" | "add" | "compass-outline" | "chatbubbles-outline"; activeIcon: "home" | "play-circle" | "add" | "compass" | "chatbubbles" }>; activeTab: Tab; onSelect: (tab: Tab) => void; user: UserProfile | null; authenticated: boolean; onSignIn: () => void; onOpenSettings: () => void }) {
   return (
     <View style={styles.sideNav}>
       <BrandHeader subtitle="Your world, in motion." />
       <View style={styles.sideNavItems}>{tabs.map((item) => {
         const selected = activeTab === item.name;
         return <Pressable key={item.name} onPress={() => onSelect(item.name)} style={[styles.sideNavItem, selected && styles.sideNavItemActive]}><Ionicons name={selected ? item.activeIcon : item.icon} size={19} color={selected ? colors.violetLight : colors.textMuted} /><Text style={[styles.sideNavText, selected && { color: colors.text }]}>{item.name}</Text>{item.name === "Create" ? <View style={styles.sideNavPlus}><Ionicons name="add" size={14} color={colors.text} /></View> : null}</Pressable>;
-      })}</View>
+      })}
+        <Pressable onPress={onOpenSettings} style={styles.sideNavItem} accessibilityLabel="Open Settings"><Ionicons name="options-outline" size={19} color={colors.textMuted} /><Text style={styles.sideNavText}>Settings</Text></Pressable>
+      </View>
       <View style={styles.sideNavBottom}><View style={styles.sidebarHint}><Ionicons name="sparkles-outline" size={16} color={colors.cyan} /><Text style={styles.sidebarHintText}>A kinder corner{`\n`}of the internet.</Text></View><Pressable onPress={authenticated ? () => onSelect("Inbox") : onSignIn} style={styles.sideProfile}><View style={styles.sideAvatar}><Text style={styles.sideAvatarText}>{user?.displayName.slice(0, 1) ?? "Y"}</Text></View><View style={{ flex: 1 }}><Text style={styles.sideUser}>{user?.displayName ?? "Explore Vyzu"}</Text><Text style={styles.sideHandle}>{authenticated ? `@${user?.username}` : "Preview mode"}</Text></View><Ionicons name="ellipsis-horizontal" size={17} color={colors.textMuted} /></Pressable></View>
     </View>
   );
@@ -297,6 +335,8 @@ const styles = StyleSheet.create({
   sideAvatarText: { color: "#FFFFFF", fontSize: 15, fontWeight: "800" },
   sideUser: { color: colors.text, fontSize: 11, fontWeight: "700" },
   sideHandle: { color: colors.textQuiet, fontSize: 9, marginTop: 3 },
+  wakingPill: { position: "absolute", top: Platform.OS === "web" ? 14 : 48, alignSelf: "center", zIndex: 40, flexDirection: "row", alignItems: "center", gap: 7, height: 30, paddingHorizontal: 12, borderRadius: 99, backgroundColor: "rgba(17,17,22,0.82)", borderWidth: 1, borderColor: colors.border, shadowColor: "#000000", shadowOpacity: 0.25, shadowRadius: 8, shadowOffset: { width: 0, height: 2 } },
+  wakingText: { color: colors.textMuted, fontSize: 10, fontWeight: "600", letterSpacing: 0.2 },
   toast: { position: "absolute", bottom: Platform.OS === "web" ? 78 : 81, left: 15, right: 15, alignSelf: "center", maxWidth: 520, minHeight: 46, borderRadius: 15, paddingHorizontal: 13, flexDirection: "row", alignItems: "center", gap: 9, backgroundColor: "#202027", borderWidth: 1, borderColor: colors.borderStrong, shadowColor: "#000000", shadowOpacity: 0.28, shadowRadius: 12, shadowOffset: { width: 0, height: 4 }, elevation: 8 },
   toastDesktop: { bottom: 28 },
   toastText: { color: colors.text, fontSize: 10, flex: 1, lineHeight: 15 },

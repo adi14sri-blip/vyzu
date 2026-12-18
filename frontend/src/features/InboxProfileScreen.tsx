@@ -18,7 +18,9 @@ import { AppButton, Avatar, GlassSurface, SectionHeading } from "../components/P
 import { demoConversations } from "./demo-data";
 import { ProfileStudio } from "./ProfileStudio";
 import {
+  acceptConversationRequest,
   applyRocketChatToken,
+  blockConversationRequest,
   createConversation,
   createNote,
   fetchConversations,
@@ -43,10 +45,20 @@ import {
   type UserProfile,
   verifyInboxIntegrations
 } from "../services/api";
+import { decryptDirectMessage, e2eeSupported, encryptDirectMessage, isE2eePayload, ensureE2eeIdentity } from "../services/e2ee";
+import { summarizeWithLocalModel } from "../services/local-ai";
+import { usePreferences } from "../services/preferences";
+import { isSpeechSupported, SPEECH_LANGS, startDictation } from "../services/speech";
 import { colors, spacing } from "../theme/tokens";
 
 type ViewMode = "inbox" | "profile";
-type SourceFilter = "all" | "unread" | InboxSource;
+type SourceFilter = "all" | "unread" | "requests" | InboxSource;
+const GROUP_TOPICS = ["general", "design", "launch", "random"] as const;
+const SCHEDULE_DELAY_MS = 10_000;
+
+function isIncomingRequest(conversation: ConversationSummary, userId?: string): boolean {
+  return conversation.requestState === "PENDING" && conversation.kind === "DIRECT" && conversation.createdById !== userId;
+}
 type IoniconName = ComponentProps<typeof Ionicons>["name"];
 type SocketAck<T> = { ok: boolean; error?: string; message?: T };
 
@@ -149,14 +161,17 @@ export function InboxProfileScreen({
   authenticated,
   onNotice,
   onSignOut,
-  onSignIn
+  onSignIn,
+  onOpenSettings
 }: {
   user: UserProfile | null;
   authenticated: boolean;
   onNotice: (message: string) => void;
   onSignOut: () => void;
   onSignIn: () => void;
+  onOpenSettings?: () => void;
 }) {
+  const { prefs, update: updatePrefs } = usePreferences();
   const [mode, setMode] = useState<ViewMode>("inbox");
   const [conversations, setConversations] = useState<ConversationSummary[]>([]);
   const [loading, setLoading] = useState(false);
@@ -195,6 +210,16 @@ export function InboxProfileScreen({
   const [vanishMode, setVanishMode] = useState(false);
   const [searchingUsers, setSearchingUsers] = useState(false);
   const [creatingChat, setCreatingChat] = useState(false);
+  const [requestActionBusy, setRequestActionBusy] = useState<string | null>(null);
+  const [activeTopic, setActiveTopic] = useState<string | null>(null);
+  const [aiOpen, setAiOpen] = useState(false);
+  const [summaryLines, setSummaryLines] = useState<string[]>([]);
+  const [summaryEngine, setSummaryEngine] = useState<"on-device" | "local-model">("on-device");
+  const [summarizing, setSummarizing] = useState(false);
+  const [dictating, setDictating] = useState(false);
+  const [speechIdx, setSpeechIdx] = useState(0);
+  const [decrypted, setDecrypted] = useState<Record<string, string>>({});
+  const stopDictationRef = useRef<(() => void) | null>(null);
   const socketRef = useRef<Socket | null>(null);
   const activeConversationIdRef = useRef<string | null>(null);
   const conversationsRef = useRef(conversations);
@@ -206,6 +231,8 @@ export function InboxProfileScreen({
   conversationsRef.current = conversations;
   const { width } = useWindowDimensions();
   const maxWidth = width > 800 ? 720 : 620;
+  const isSplit = width >= 980;
+  const speechLang = SPEECH_LANGS[speechIdx % SPEECH_LANGS.length]!;
   const activeConversationId = activeConversation?.id ?? null;
 
   useEffect(() => {
@@ -341,6 +368,15 @@ export function InboxProfileScreen({
         ? { ...current, ...conversation, messages: incomingMessages.length ? incomingMessages : current.messages }
         : current);
     });
+    socket.on("conversation:accepted", (conversation: ConversationSummary) => {
+      if (!conversation?.id) return;
+      setConversations((items) => items.map((item) => item.id === conversation.id
+        ? { ...item, ...conversation, messages: item.messages, unreadCount: item.unreadCount ?? 0 }
+        : item));
+      setActiveConversation((current) => current && current.id === conversation.id
+        ? { ...current, requestState: "ACCEPTED" as const }
+        : current);
+    });
     socket.on("conversation:typing", (event: { conversationId: string; userId: string; isTyping: boolean }) => {
       if (event.conversationId !== activeConversationIdRef.current || event.userId === user?.id) return;
       setTyping(event.isTyping);
@@ -384,6 +420,7 @@ export function InboxProfileScreen({
     setPeerReadAt(otherMember?.lastReadAt ?? null);
     setTyping(false);
     setReactionTarget(null);
+    setActiveTopic(null);
     joinConversation(activeConversationId, (ack) => {
       if (!ack.ok) {
         onNotice(ack.error ?? "Could not join this conversation.");
@@ -398,6 +435,131 @@ export function InboxProfileScreen({
       socketRef.current?.emit("conversation:typing", { conversationId: activeConversationId, isTyping: false });
     };
   }, [activeConversationId, authenticated, joinConversation, onNotice, user?.id]);
+
+  // E2EE identity: generate/publish this browser's public key once signed in.
+  useEffect(() => {
+    if (!authenticated || !user?.id) return;
+    void ensureE2eeIdentity(user.id, user.e2eePublicKey ?? null);
+  }, [authenticated, user?.e2eePublicKey, user?.id]);
+
+  // Decrypt E2EE 1:1 payloads locally using the sender's published public key.
+  useEffect(() => {
+    if (!user?.id || !activeConversation || conversationSourceOf(activeConversation) !== "vyzu") return;
+    const pending = messages.filter((message) => isE2eePayload(message.body) && !(message.id in decrypted));
+    if (!pending.length) return;
+    let active = true;
+    void (async () => {
+      const updates: Record<string, string> = {};
+      for (const message of pending) {
+        const senderKey = activeConversation.members.find((member) => member.userId === message.senderId)?.user.e2eePublicKey;
+        if (!senderKey || !message.body) continue;
+        const plain = await decryptDirectMessage(user!.id, message.body, senderKey);
+        if (plain !== null) updates[message.id] = plain;
+      }
+      if (active && Object.keys(updates).length) setDecrypted((current) => ({ ...current, ...updates }));
+    })();
+    return () => { active = false; };
+  }, [activeConversation, decrypted, messages, user?.id]);
+
+  useEffect(() => () => {
+    stopDictationRef.current?.();
+    stopDictationRef.current = null;
+  }, []);
+
+  const toggleDictation = () => {
+    if (dictating) {
+      stopDictationRef.current?.();
+      stopDictationRef.current = null;
+      setDictating(false);
+      return;
+    }
+    if (!isSpeechSupported()) {
+      onNotice("Voice typing needs a browser with the Web Speech API (Chrome, Edge or Safari).");
+      return;
+    }
+    const stop = startDictation(speechLang.id, {
+      onFinal: (text) => {
+        setDraftMessage((current) => `${current}${current && !/\s$/.test(current) ? " " : ""}${text}`);
+      },
+      onEnd: (error) => {
+        stopDictationRef.current = null;
+        setDictating(false);
+        if (error) onNotice(error);
+      }
+    });
+    if (stop) {
+      stopDictationRef.current = stop;
+      setDictating(true);
+      onNotice(`Dictating in ${speechLang.label} — processed by your browser, never uploaded to Vyzu.`);
+    }
+  };
+
+  const summarizeUnread = async () => {
+    setSummarizing(true);
+    try {
+      const unread = conversations.filter((item) => !isIncomingRequest(item, user?.id) && (item.unreadCount ?? 0) > 0);
+      const pool = unread.length ? unread : conversations.filter((item) => !isIncomingRequest(item, user?.id));
+      const texts: string[] = [];
+      if (activeConversation) {
+        for (const message of messages.slice(-10)) {
+          const text = message.body ? (decrypted[message.id] ?? (isE2eePayload(message.body) ? null : message.body)) : null;
+          if (text) texts.push(text);
+        }
+      }
+      for (const item of pool.slice(0, 10)) {
+        for (const message of item.messages) {
+          if (message.body && !isE2eePayload(message.body)) texts.push(message.body);
+        }
+      }
+      if (!texts.length) {
+        for (const item of pool.slice(0, 6)) {
+          if (item.id.startsWith("rc_") || item.id.startsWith("sig_")) continue;
+          try {
+            const { items } = await fetchMessages(item.id);
+            for (const message of items.slice(-6)) {
+              if (message.body && !isE2eePayload(message.body)) texts.push(message.body);
+            }
+          } catch {
+            // Skip conversations we cannot read.
+          }
+        }
+      }
+      if (!texts.length) {
+        setSummaryEngine("on-device");
+        setSummaryLines(["Nothing unread to summarize — your inbox is calm and caught up. ✨"]);
+        return;
+      }
+      const { lines, engine } = await summarizeWithLocalModel({ texts, localModelUrl: prefs.localModelUrl, maxSentences: 4 });
+      setSummaryEngine(engine);
+      setSummaryLines(lines.length ? lines.map((line) => line.text) : ["Nothing notable to highlight yet."]);
+    } finally {
+      setSummarizing(false);
+    }
+  };
+
+  const respondToRequest = async (conversation: ConversationSummary, action: "accept" | "block") => {
+    if (requestActionBusy) return;
+    setRequestActionBusy(conversation.id);
+    try {
+      if (action === "accept") {
+        const { conversation: updated } = await acceptConversationRequest(conversation.id);
+        setConversations((items) => items.map((item) => item.id === conversation.id
+          ? { ...item, ...updated, messages: item.messages, unreadCount: 0 }
+          : item));
+        setActiveConversation((current) => current && current.id === conversation.id ? { ...current, requestState: "ACCEPTED" } : current);
+        onNotice(`Accepted — you can reply to ${conversationTitle(updated, user?.id)} now.`);
+        if (sourceFilter === "requests") setSourceFilter("all");
+      } else {
+        await blockConversationRequest(conversation.id);
+        setConversations((items) => items.filter((item) => item.id !== conversation.id));
+        onNotice("Blocked. They can’t message you again.");
+      }
+    } catch (error) {
+      onNotice(error instanceof Error ? error.message : "Could not update this message request.");
+    } finally {
+      setRequestActionBusy(null);
+    }
+  };
 
   const openConversation = (conversation: ConversationSummary) => {
     setReactionTarget(null);
@@ -435,34 +597,70 @@ export function InboxProfileScreen({
       onNotice(message);
     };
 
-    // Rocket.Chat / Signal messages, and any message when the socket is down, go through the HTTP API.
-    const deliverViaHttp = async () => {
-      try {
-        const { message } = await sendMessage(conversationId, body);
-        appendMessage(message);
-      } catch (error) {
-        fail(error instanceof Error ? error.message : "Could not send message.");
-      } finally {
-        setSending(false);
-      }
-    };
+    const source = sourceOfConversationId(conversationId);
+    const conversation = conversationsRef.current.find((item) => item.id === conversationId) ?? activeConversation;
+    const topic = source === "vyzu" && conversation?.kind === "GROUP" ? activeTopic : null;
+    const sendMode = prefs.sendMode;
+    const silence = sendMode === "silent";
 
-    if (sourceOfConversationId(conversationId) !== "vyzu") {
-      void deliverViaHttp();
-      return;
-    }
-    if (!socket?.connected) {
-      void deliverViaHttp();
-      return;
-    }
-    socket.timeout(10_000).emit("message:send", { conversationId, body }, (timeoutError: Error | null, ack: SocketAck<InboxMessage>) => {
-      if (timeoutError || !ack?.ok || !ack.message) {
-        void deliverViaHttp();
+    const deliver = async () => {
+      let wireBody = body;
+      // Client-side E2EE for 1:1 Vyzu chats when the peer has published a key.
+      if (source === "vyzu" && conversation?.kind === "DIRECT" && user?.id && e2eeSupported()) {
+        const peerKey = conversation.members.find((member) => member.userId !== user.id)?.user.e2eePublicKey;
+        if (peerKey) {
+          const encrypted = await encryptDirectMessage(user.id, body, peerKey).catch(() => null);
+          if (encrypted) {
+            wireBody = encrypted;
+            setDecrypted((current) => ({ ...current, [`pending:${body}`]: body }));
+          }
+        }
+      }
+
+      // Rocket.Chat / Signal messages, and any message when the socket is down, go through the HTTP API.
+      const deliverViaHttp = async () => {
+        try {
+          const { message } = await sendMessage(conversationId, wireBody, { topic, silent: silence });
+          if (isE2eePayload(message.body)) setDecrypted((current) => ({ ...current, [message.id]: body }));
+          appendMessage(message);
+        } catch (error) {
+          fail(error instanceof Error ? error.message : "Could not send message.");
+        } finally {
+          setSending(false);
+        }
+      };
+
+      if (source !== "vyzu") {
+        await deliverViaHttp();
         return;
       }
-      appendMessage(ack.message);
+      const live = socketRef.current;
+      if (!live?.connected) {
+        await deliverViaHttp();
+        return;
+      }
+      live.timeout(10_000).emit(
+        "message:send",
+        { conversationId, body: wireBody, ...(topic ? { topic } : {}), ...(silence ? { silent: true } : {}) },
+        (timeoutError: Error | null, ack: SocketAck<InboxMessage>) => {
+          if (timeoutError || !ack?.ok || !ack.message) {
+            void deliverViaHttp();
+            return;
+          }
+          if (isE2eePayload(ack.message.body)) setDecrypted((current) => ({ ...current, [ack.message!.id]: body }));
+          appendMessage(ack.message);
+          setSending(false);
+        }
+      );
+    };
+
+    if (sendMode === "schedule") {
       setSending(false);
-    });
+      onNotice(`Scheduled — sending in ${Math.round(SCHEDULE_DELAY_MS / 1000)} seconds. Switch to Normal Send to send instantly.`);
+      setTimeout(() => { void deliver(); }, SCHEDULE_DELAY_MS);
+      return;
+    }
+    void deliver();
   };
 
   const changeDraft = (text: string) => {
@@ -687,7 +885,8 @@ export function InboxProfileScreen({
     );
   }
 
-  if (activeConversation) {
+  const renderThread = () => {
+    if (!activeConversation) return null;
     const source = conversationSourceOf(activeConversation);
     const theme = sourceTheme[source];
     const title = conversationTitle(activeConversation, user?.id);
@@ -699,13 +898,22 @@ export function InboxProfileScreen({
         ? "Signal · end-to-end encrypted"
         : source === "rocketchat"
           ? "Rocket.Chat · synced messages"
+          : activeConversation.requestState === "PENDING"
+            ? activeConversation.createdById === user?.id
+              ? "Message request sent · awaiting acceptance"
+              : "Message request · accept to reply"
           : activeConversation.vanishMode
             ? "Disappearing messages · 24 hours"
             : activeConversation.kind === "GROUP"
               ? `${activeConversation.members.length} members · Vyzu chat`
-              : "Vyzu chat · online";
+              : source === "vyzu" && otherMember?.user.e2eePublicKey
+                ? "Vyzu chat · end-to-end encrypted"
+                : "Vyzu chat · online";
+    const isGroupVyzu = source === "vyzu" && activeConversation.kind === "GROUP";
+    const visibleMessages = activeTopic ? messages.filter((message) => message.topic === activeTopic) : messages;
+    const e2eeActive = source === "vyzu" && activeConversation.kind === "DIRECT" && Boolean(otherMember?.user.e2eePublicKey);
     return (
-      <KeyboardAvoidingView style={[styles.root, { maxWidth, alignSelf: "center", width: "100%" }]} behavior={Platform.OS === "ios" ? "padding" : undefined}>
+      <KeyboardAvoidingView style={[styles.root, { maxWidth: isSplit ? undefined : maxWidth, alignSelf: "center", width: "100%" }]} behavior={Platform.OS === "ios" ? "padding" : undefined}>
         <View style={styles.threadHeader}>
           <Pressable onPress={() => { setActiveConversation(null); setReactionTarget(null); }} style={styles.backButton} accessibilityLabel="Back to conversations">
             <Ionicons name="arrow-back" size={18} color={colors.text} />
@@ -730,31 +938,51 @@ export function InboxProfileScreen({
           </Pressable>
         </View>
 
+        {isGroupVyzu ? (
+          <View style={styles.topicBar}>
+            <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={styles.topicRail}>
+              <Pressable onPress={() => setActiveTopic(null)} style={[styles.topicChip, activeTopic === null && styles.topicChipActive]}>
+                <Text style={[styles.topicChipText, activeTopic === null && styles.topicChipTextActive]}>All topics</Text>
+              </Pressable>
+              {GROUP_TOPICS.map((topic) => {
+                const active = activeTopic === topic;
+                const count = messages.filter((message) => message.topic === topic).length;
+                return (
+                  <Pressable key={topic} onPress={() => setActiveTopic(active ? null : topic)} style={[styles.topicChip, active && styles.topicChipActive]}>
+                    <Text style={[styles.topicChipText, active && styles.topicChipTextActive]}>#{topic}{count ? ` · ${count}` : ""}</Text>
+                  </Pressable>
+                );
+              })}
+            </ScrollView>
+            <Text style={styles.topicHint}>{activeTopic ? `Showing #${activeTopic} · new messages are tagged #${activeTopic}` : "Pick a topic to tag your next message"}</Text>
+          </View>
+        ) : null}
+
         <ScrollView
           ref={threadScrollRef}
           contentContainerStyle={styles.messageList}
           showsVerticalScrollIndicator={false}
           onContentSizeChange={() => threadScrollRef.current?.scrollToEnd({ animated: false })}
         >
-          {!messages.length ? (
+          {!visibleMessages.length ? (
             <View style={styles.threadEmpty}>
               <View style={[styles.threadEmptyIcon, { backgroundColor: `${theme.color}22` }]}>
                 <Ionicons name={theme.icon} size={20} color={theme.color} />
               </View>
-              <Text style={styles.emptyTitle}>{authenticated ? "No messages yet" : "A little preview"}</Text>
+              <Text style={styles.emptyTitle}>{authenticated ? (activeTopic ? `No #${activeTopic} messages yet` : "No messages yet") : "A little preview"}</Text>
               <Text style={styles.emptyCopy}>
                 {!authenticated
                   ? "Sign in to load real conversations."
                   : source === "vyzu"
-                    ? "Say hi — your first message starts the thread."
+                    ? (isGroupVyzu && activeTopic ? `Say something in #${activeTopic} — it will be tagged for this thread.` : "Say hi — your first message starts the thread.")
                     : `Replies go out through ${theme.label}.`}
               </Text>
             </View>
           ) : null}
-          {messages.map((message, index) => {
+          {visibleMessages.map((message, index) => {
             const own = message.senderId === user?.id;
             const day = dayLabel(message.createdAt);
-            const previousDay = index > 0 ? dayLabel(messages[index - 1]!.createdAt) : null;
+            const previousDay = index > 0 ? dayLabel(visibleMessages[index - 1]!.createdAt) : null;
             const read = own && Boolean(peerReadAt) && new Date(peerReadAt as string).getTime() >= new Date(message.createdAt).getTime();
             const reactionEmojis = [...new Set((message.reactions ?? []).map((reaction) => reaction.emoji))];
             const messageSource = messageSourceOf(message);
@@ -775,7 +1003,18 @@ export function InboxProfileScreen({
                       {senderName}{messageSource !== source ? ` · via ${sourceTheme[messageSource].label}` : ""}
                     </Text>
                   ) : null}
-                  <Text style={styles.messageText}>{message.body ?? "Shared a message"}</Text>
+                  {message.topic ? (
+                    <View style={styles.messageTopicTag}><Text style={styles.messageTopicText}>#{message.topic}</Text></View>
+                  ) : null}
+                  {(() => {
+                    const raw = message.body ?? "";
+                    const plain = decrypted[message.id] ?? (isE2eePayload(raw) ? null : raw);
+                    return (
+                      <Text style={[styles.messageText, { fontSize: prefs.fontSize, lineHeight: Math.round(prefs.fontSize * 1.45) }]}>
+                        {plain ?? "🔒 Encrypted message — decrypting on this device…"}
+                      </Text>
+                    );
+                  })()}
                   <View style={styles.messageMetaRow}>
                     <Text style={[styles.messageTime, own && { color: "rgba(255,255,255,0.68)" }]}>
                       {formatMessageTime(message.createdAt)}{own ? (read ? " · Seen" : " · Sent") : ""}
@@ -813,6 +1052,30 @@ export function InboxProfileScreen({
           </View>
         ) : null}
 
+        {source === "vyzu" ? (
+          <View style={styles.composerMeta}>
+            <Pressable
+              onPress={toggleDictation}
+              style={[styles.metaChip, dictating && styles.metaChipActive]}
+              accessibilityLabel={dictating ? "Stop voice dictation" : "Start voice dictation"}
+            >
+              <Ionicons name={dictating ? "mic" : "mic-outline"} size={13} color={dictating ? colors.rose : colors.textMuted} />
+              <Text style={[styles.metaChipText, dictating && { color: colors.rose }]}>
+                {dictating ? "Listening…" : `Dictate · ${speechLang.short}`}
+              </Text>
+            </Pressable>
+            <Pressable
+              onPress={() => { setSpeechIdx((value) => (value + 1) % SPEECH_LANGS.length); onNotice("Voice language switched. Dictation uses your browser's speech engine — no audio is sent to Vyzu."); }}
+              style={styles.metaChip}
+              accessibilityLabel="Cycle dictation language"
+            >
+              <Ionicons name="language-outline" size={13} color={colors.textMuted} />
+              <Text style={styles.metaChipText}>{speechLang.label}</Text>
+            </Pressable>
+            <Text style={styles.composerPrivacy}>{e2eeActive ? "Encrypted in your browser · on-device/browser speech only" : "Voice typing is processed by your browser"}</Text>
+          </View>
+        ) : null}
+
         <View style={styles.composer}>
           <Pressable onPress={() => onNotice("Photo messages are coming soon.")} accessibilityLabel="Add an attachment">
             <Ionicons name="add-circle-outline" size={24} color={theme.color} />
@@ -837,33 +1100,43 @@ export function InboxProfileScreen({
         </View>
       </KeyboardAvoidingView>
     );
-  }
+  };
+  if (activeConversation && !isSplit) return renderThread();
 
   const inboxQuery = searchText.trim().toLowerCase();
-  const filteredConversations = conversations.filter((conversation) => {
-    const source = conversationSourceOf(conversation);
-    if (sourceFilter === "unread" && (conversation.unreadCount ?? 0) <= 0) return false;
-    if (sourceFilter !== "all" && sourceFilter !== "unread" && source !== sourceFilter) return false;
+  const incomingRequests = conversations.filter((conversation) => isIncomingRequest(conversation, user?.id));
+  const inboxPool = conversations.filter((conversation) => !isIncomingRequest(conversation, user?.id));
+  const matchesQuery = (conversation: ConversationSummary) => {
     if (!inboxQuery) return true;
     const names = conversation.members.map((member) => `${member.user.displayName} ${member.user.username}`).join(" ");
     const preview = conversation.messages[0];
     const previewText = preview ? `${preview.sender?.displayName ?? ""} ${preview.body ?? ""}` : "";
     return `${conversation.title ?? ""} ${names} ${previewText}`.toLowerCase().includes(inboxQuery);
-  });
+  };
+  const filteredConversations = sourceFilter === "requests"
+    ? incomingRequests.filter(matchesQuery)
+    : inboxPool.filter((conversation) => {
+        const source = conversationSourceOf(conversation);
+        if (sourceFilter === "unread" && (conversation.unreadCount ?? 0) <= 0) return false;
+        if (sourceFilter !== "all" && sourceFilter !== "unread" && source !== sourceFilter) return false;
+        return matchesQuery(conversation);
+      });
 
   const filterTabs: Array<{ key: SourceFilter; label: string; count: number; color: string; icon?: IoniconName }> = [
-    { key: "all", label: "All", count: conversations.length, color: colors.violetLight },
-    { key: "unread", label: "Unread", count: conversations.filter((item) => (item.unreadCount ?? 0) > 0).length, color: colors.cyan },
-    { key: "vyzu", label: "Vyzu", count: conversations.filter((item) => conversationSourceOf(item) === "vyzu").length, color: sourceTheme.vyzu.color, icon: sourceTheme.vyzu.icon },
-    { key: "rocketchat", label: "Rocket.Chat", count: conversations.filter((item) => conversationSourceOf(item) === "rocketchat").length, color: sourceTheme.rocketchat.color, icon: sourceTheme.rocketchat.icon },
-    { key: "signal", label: "Signal", count: conversations.filter((item) => conversationSourceOf(item) === "signal").length, color: sourceTheme.signal.color, icon: sourceTheme.signal.icon }
+    { key: "all", label: "All", count: inboxPool.length, color: colors.violetLight },
+    { key: "unread", label: "Unread", count: inboxPool.filter((item) => (item.unreadCount ?? 0) > 0).length, color: colors.cyan },
+    { key: "requests", label: "Requests", count: incomingRequests.length, color: colors.amber, icon: "shield-checkmark-outline" as IoniconName },
+    { key: "vyzu", label: "Vyzu", count: inboxPool.filter((item) => conversationSourceOf(item) === "vyzu").length, color: sourceTheme.vyzu.color, icon: sourceTheme.vyzu.icon },
+    { key: "rocketchat", label: "Rocket.Chat", count: inboxPool.filter((item) => conversationSourceOf(item) === "rocketchat").length, color: sourceTheme.rocketchat.color, icon: sourceTheme.rocketchat.icon },
+    { key: "signal", label: "Signal", count: inboxPool.filter((item) => conversationSourceOf(item) === "signal").length, color: sourceTheme.signal.color, icon: sourceTheme.signal.icon }
   ];
 
   return (
-    <View style={styles.root}>
+    <View style={[styles.root, isSplit && styles.splitRoot]}>
+      <View style={isSplit ? styles.splitList : styles.splitListFull}>
       <ScrollView
         style={styles.root}
-        contentContainerStyle={[styles.content, { maxWidth, paddingHorizontal: Math.max(10, Math.min(spacing.md, width * 0.05)) }]}
+        contentContainerStyle={[styles.content, { maxWidth: isSplit ? 430 : maxWidth, paddingHorizontal: Math.max(10, Math.min(spacing.md, width * 0.04)) }]}
         showsVerticalScrollIndicator={false}
         refreshControl={authenticated ? <RefreshControl refreshing={refreshing} onRefresh={() => void refreshAll()} tintColor={colors.violetLight} /> : undefined}
       >
@@ -873,6 +1146,22 @@ export function InboxProfileScreen({
             <Text style={styles.pageTitle}>Inbox <Text style={{ color: colors.cyan }}>✳</Text></Text>
           </View>
           <View style={styles.headerActions}>
+            {!prefs.hiddenTabs.ai ? (
+              <Pressable
+                onPress={() => {
+                  if (!prefs.aiEnabled) {
+                    updatePrefs({ aiEnabled: true });
+                    onNotice("AI Helper enabled — runs on your device, nothing sent to paid APIs.");
+                  }
+                  setAiOpen(true);
+                }}
+                style={[styles.aiPill, prefs.aiEnabled && styles.aiPillOn]}
+                accessibilityLabel="Open AI Helper to summarize unread messages"
+              >
+                <Ionicons name="sparkles-outline" size={13} color={prefs.aiEnabled ? colors.cyan : colors.textMuted} />
+                <Text style={[styles.aiPillText, prefs.aiEnabled && { color: colors.cyan }]}>AI Helper</Text>
+              </Pressable>
+            ) : null}
             <Pressable
               onPress={() => authenticated ? setNewChatOpen(true) : onNotice("Sign in to start a conversation.")}
               style={styles.headerIconButton}
@@ -916,55 +1205,57 @@ export function InboxProfileScreen({
           </View>
         ) : null}
 
-        <GlassSurface intensity={18} style={styles.noteSection}>
-          <View style={styles.noteHeading}>
-            <SectionHeading title="Notes" action="See all" onAction={() => onNotice(notes.length ? "Notes from your mutuals are here for 24 hours." : "Share a note — it stays up for 24 hours.")} />
-            <Text style={styles.noteExpires}>24 HOURS</Text>
-          </View>
-          <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={styles.notesRail}>
-            <Pressable onPress={() => authenticated ? undefined : onNotice("Sign in to share a note.")} style={styles.noteItem}>
-              <View style={[styles.noteBubble, styles.noteBubbleOwn]}>
-                {myNote ? <Text numberOfLines={3} style={styles.noteBodySmall}>{myNote}</Text> : <Text style={styles.noteAdd}>＋</Text>}
-              </View>
-              <Text numberOfLines={1} style={styles.noteName}>Your note</Text>
-            </Pressable>
-            {notes.length ? notes.slice(0, 12).map((note) => (
-              <Pressable key={note.id} onPress={() => onNotice(`${note.user.displayName}: ${note.body}`)} style={styles.noteItem}>
-                <View style={[styles.noteBubble, styles.noteBubbleReal]}>
-                  <Text numberOfLines={3} style={styles.noteBodySmall}>{note.body}</Text>
-                </View>
-                <Text numberOfLines={1} style={styles.noteName}>{note.user.displayName.split(" ")[0]}</Text>
-              </Pressable>
-            )) : demoConversations.map((person, index) => (
-              <Pressable
-                key={person.handle}
-                onPress={() => onNotice(`${person.name}’s note: ${index === 0 ? "making something new ✨" : "slow morning kind of day ☁️"}`)}
-                style={styles.noteItem}
-              >
-                <View style={[styles.noteBubble, { backgroundColor: index === 0 ? "#27204A" : "#16313B" }]}>
-                  <Text style={styles.noteEmoji}>{["✨", "🌿", "☁️"][index]}</Text>
-                </View>
-                <Text numberOfLines={1} style={styles.noteName}>{person.name.split(" ")[0]}</Text>
-              </Pressable>
-            ))}
-          </ScrollView>
-          {authenticated ? (
-            <View style={styles.noteComposer}>
-              <TextInput
-                value={noteDraft}
-                onChangeText={(text) => setNoteDraft(text.slice(0, 60))}
-                placeholder="Leave a little note…"
-                placeholderTextColor={colors.textQuiet}
-                style={styles.noteInput}
-                maxLength={60}
-              />
-              <Text style={styles.noteCounter}>{noteDraft.length}/60</Text>
-              <Pressable onPress={() => void saveNote()} disabled={!noteDraft.trim() || noteBusy} style={styles.noteSend} accessibilityLabel="Post note">
-                <Ionicons name="arrow-up" size={15} color="#FFFFFF" />
-              </Pressable>
+        {!prefs.hiddenTabs.notes ? (
+          <GlassSurface intensity={18} style={styles.noteSection}>
+            <View style={styles.noteHeading}>
+              <SectionHeading title="Notes" action="See all" onAction={() => onNotice(notes.length ? "Notes from your mutuals are here for 24 hours." : "Share a note — it stays up for 24 hours.")} />
+              <Text style={styles.noteExpires}>24 HOURS</Text>
             </View>
-          ) : null}
-        </GlassSurface>
+            <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={styles.notesRail}>
+              <Pressable onPress={() => authenticated ? undefined : onNotice("Sign in to share a note.")} style={styles.noteItem}>
+                <View style={[styles.noteBubble, styles.noteBubbleOwn]}>
+                  {myNote ? <Text numberOfLines={3} style={styles.noteBodySmall}>{myNote}</Text> : <Text style={styles.noteAdd}>＋</Text>}
+                </View>
+                <Text numberOfLines={1} style={styles.noteName}>Your note</Text>
+              </Pressable>
+              {notes.length ? notes.slice(0, 12).map((note) => (
+                <Pressable key={note.id} onPress={() => onNotice(`${note.user.displayName}: ${note.body}`)} style={styles.noteItem}>
+                  <View style={[styles.noteBubble, styles.noteBubbleReal]}>
+                    <Text numberOfLines={3} style={styles.noteBodySmall}>{note.body}</Text>
+                  </View>
+                  <Text numberOfLines={1} style={styles.noteName}>{note.user.displayName.split(" ")[0]}</Text>
+                </Pressable>
+              )) : demoConversations.map((person, index) => (
+                <Pressable
+                  key={person.handle}
+                  onPress={() => onNotice(`${person.name}’s note: ${index === 0 ? "making something new ✨" : "slow morning kind of day ☁️"}`)}
+                  style={styles.noteItem}
+                >
+                  <View style={[styles.noteBubble, { backgroundColor: index === 0 ? "#27204A" : "#16313B" }]}>
+                    <Text style={styles.noteEmoji}>{["✨", "🌿", "☁️"][index]}</Text>
+                  </View>
+                  <Text numberOfLines={1} style={styles.noteName}>{person.name.split(" ")[0]}</Text>
+                </Pressable>
+              ))}
+            </ScrollView>
+            {authenticated ? (
+              <View style={styles.noteComposer}>
+                <TextInput
+                  value={noteDraft}
+                  onChangeText={(text) => setNoteDraft(text.slice(0, 60))}
+                  placeholder="Leave a little note…"
+                  placeholderTextColor={colors.textQuiet}
+                  style={styles.noteInput}
+                  maxLength={60}
+                />
+                <Text style={styles.noteCounter}>{noteDraft.length}/60</Text>
+                <Pressable onPress={() => void saveNote()} disabled={!noteDraft.trim() || noteBusy} style={styles.noteSend} accessibilityLabel="Post note">
+                  <Ionicons name="arrow-up" size={15} color="#FFFFFF" />
+                </Pressable>
+              </View>
+            ) : null}
+          </GlassSurface>
+        ) : null}
 
         <View style={styles.messageHeading}>
           <SectionHeading title="Conversations" action="New chat" onAction={() => authenticated ? setNewChatOpen(true) : onNotice("Sign in to start a conversation.")} />
@@ -1059,11 +1350,13 @@ export function InboxProfileScreen({
               const previewText = preview ? `${prefix}${preview.body ?? "Shared a message"}` : "Start a conversation";
               const time = preview?.createdAt ?? conversation.updatedAt ?? conversation.createdAt;
               const avatarUrl = other?.user.avatarUrl ?? null;
+              const incomingRequest = isIncomingRequest(conversation, user?.id);
+              const sentRequest = conversation.requestState === "PENDING" && !incomingRequest;
               return (
                 <Pressable
                   key={conversation.id}
-                  onPress={() => openConversation(conversation)}
-                  style={({ pressed }) => [styles.conversationRow, pressed && styles.conversationRowPressed]}
+                  onPress={() => incomingRequest ? onNotice("Accept or block this message request first.") : openConversation(conversation)}
+                  style={({ pressed }) => [styles.conversationRow, activeConversationId === conversation.id && styles.conversationRowActive, pressed && styles.conversationRowPressed]}
                 >
                   <View>
                     <SourceAvatar title={title} source={source} size={50} avatarUrl={avatarUrl} />
@@ -1075,10 +1368,15 @@ export function InboxProfileScreen({
                     <View style={styles.conversationTitleRow}>
                       <View style={styles.conversationNameWrap}>
                         <Text numberOfLines={1} style={styles.conversationName}>{title}</Text>
-                        {source !== "vyzu" ? (
-                          <View style={[styles.sourceTag, { backgroundColor: `${theme.color}22` }]}>
-                            <Text style={[styles.sourceTagText, { color: theme.color }]}>{theme.label}</Text>
-                          </View>
+                        <View style={[styles.sourceTag, { backgroundColor: `${theme.color}22` }]}>
+                          <Ionicons name={theme.icon} size={9} color={theme.color} />
+                          <Text style={[styles.sourceTagText, { color: theme.color }]}>{theme.label}</Text>
+                        </View>
+                        {incomingRequest ? (
+                          <View style={styles.requestTag}><Text style={styles.requestTagText}>Request</Text></View>
+                        ) : null}
+                        {sentRequest ? (
+                          <View style={styles.requestTag}><Text style={styles.requestTagText}>Awaiting accept</Text></View>
                         ) : null}
                         {conversation.vanishMode ? <Ionicons name="timer-outline" size={12} color={colors.violetLight} /> : null}
                       </View>
@@ -1090,23 +1388,53 @@ export function InboxProfileScreen({
                         <View style={styles.unreadBadge}><Text style={styles.unreadBadgeText}>{unreadCount > 99 ? "99+" : unreadCount}</Text></View>
                       ) : null}
                     </View>
+                    {incomingRequest ? (
+                      <View style={styles.requestActions}>
+                        <Pressable
+                          onPress={() => void respondToRequest(conversation, "accept")}
+                          disabled={requestActionBusy === conversation.id}
+                          style={[styles.requestAccept, requestActionBusy === conversation.id && { opacity: 0.6 }]}
+                          accessibilityLabel={`Accept message request from ${title}`}
+                        >
+                          <Ionicons name="checkmark" size={13} color="#FFFFFF" />
+                          <Text style={styles.requestAcceptText}>Accept</Text>
+                        </Pressable>
+                        <Pressable
+                          onPress={() => void respondToRequest(conversation, "block")}
+                          disabled={requestActionBusy === conversation.id}
+                          style={[styles.requestBlock, requestActionBusy === conversation.id && { opacity: 0.6 }]}
+                          accessibilityLabel={`Block message request from ${title}`}
+                        >
+                          <Ionicons name="ban-outline" size={13} color={colors.rose} />
+                          <Text style={styles.requestBlockText}>Block</Text>
+                        </Pressable>
+                      </View>
+                    ) : null}
                   </View>
                 </Pressable>
               );
             }) : (
               <View style={styles.emptyInbox}>
-                <Ionicons name={inboxQuery || sourceFilter !== "all" ? "search-outline" : "chatbubbles-outline"} size={27} color={colors.violetLight} />
+                <Ionicons name={sourceFilter === "requests" ? "shield-checkmark-outline" : inboxQuery || sourceFilter !== "all" ? "search-outline" : "chatbubbles-outline"} size={27} color={colors.violetLight} />
                 <Text style={styles.emptyTitle}>
-                  {inboxQuery ? "No matching chats" : sourceFilter !== "all" && sourceFilter !== "unread" ? `No ${sourceTheme[sourceFilter].label} chats yet` : sourceFilter === "unread" ? "You're all caught up" : "Room for a hello"}
+                  {inboxQuery
+                    ? "No matching chats"
+                    : sourceFilter === "requests"
+                      ? "No message requests"
+                      : sourceFilter !== "all" && sourceFilter !== "unread"
+                        ? `No ${sourceTheme[sourceFilter].label} chats yet`
+                        : sourceFilter === "unread" ? "You're all caught up" : "Room for a hello"}
                 </Text>
                 <Text style={styles.emptyCopy}>
                   {inboxQuery
                     ? "Try another name, source or message."
-                    : sourceFilter !== "all" && sourceFilter !== "unread"
-                      ? `Connect ${sourceTheme[sourceFilter].label} in the API .env, restart, and sync — new threads land here.`
-                      : sourceFilter === "unread"
-                        ? "No unread conversations across your connected inboxes."
-                        : "Start a new chat or connect Rocket.Chat and Signal to bring everything into one place."}
+                    : sourceFilter === "requests"
+                      ? "Messages from people you don't follow land here instead of your inbox. Accept to start chatting, or block to keep things calm."
+                      : sourceFilter !== "all" && sourceFilter !== "unread"
+                        ? `Connect ${sourceTheme[sourceFilter].label} in the API .env, restart, and sync — new threads land here.`
+                        : sourceFilter === "unread"
+                          ? "No unread conversations across your connected inboxes."
+                          : "Start a new chat or connect Rocket.Chat and Signal to bring everything into one place."}
                 </Text>
               </View>
             )}
@@ -1122,6 +1450,19 @@ export function InboxProfileScreen({
         ) : null}
         <View style={{ height: 26 }} />
       </ScrollView>
+      </View>
+
+      {isSplit ? (
+        <View style={styles.splitThread}>
+          {renderThread() ?? (
+            <View style={styles.splitEmpty}>
+              <View style={styles.splitEmptyIcon}><Ionicons name="chatbubbles-outline" size={27} color={colors.violetLight} /></View>
+              <Text style={styles.emptyTitle}>Pick a conversation</Text>
+              <Text style={styles.emptyCopy}>Choose a chat on the left to read and reply without leaving your inbox.{`\n`}Encrypted 1:1 Vyzu chats decrypt right here in your browser.</Text>
+            </View>
+          )}
+        </View>
+      ) : null}
 
       <IntegrationSetupSheet
         visible={setupOpen}
@@ -1210,6 +1551,42 @@ export function InboxProfileScreen({
               <Text style={styles.createChatText}>{creatingChat ? "Starting…" : selectedUsers.length > 1 ? `Create group · ${selectedUsers.length} people` : "Start conversation"}</Text>
               <Ionicons name="arrow-forward" size={17} color="#FFFFFF" />
             </Pressable>
+          </View>
+        </KeyboardAvoidingView>
+      </Modal>
+
+      <Modal visible={aiOpen} transparent animationType="slide" onRequestClose={() => setAiOpen(false)} statusBarTranslucent>
+        <KeyboardAvoidingView behavior={Platform.OS === "ios" ? "padding" : undefined} style={styles.newChatOverlay}>
+          <Pressable onPress={() => setAiOpen(false)} style={StyleSheet.absoluteFill} accessibilityLabel="Close AI Helper" />
+          <View style={styles.aiSheet}>
+            <View style={styles.newChatHeader}>
+              <View style={{ flex: 1 }}>
+                <Text style={styles.overline}>AI HELPER · OPT-IN & LOCAL</Text>
+                <Text style={styles.newChatTitle}>Summarize unread</Text>
+                <Text style={styles.aiSub}>Runs on-device in your browser. Optional local-model hook from Settings is tried first; nothing is sent to paid APIs.</Text>
+              </View>
+              <Pressable onPress={() => setAiOpen(false)} style={styles.backButton}><Ionicons name="close" size={18} color={colors.text} /></Pressable>
+            </View>
+            <View style={styles.aiSummaryBox}>
+              {summarizing ? (
+                <View style={styles.aiLoadingRow}>
+                  <Ionicons name="sparkles" size={15} color={colors.cyan} />
+                  <Text style={styles.aiEmpty}>Reading your unread messages on this device…</Text>
+                </View>
+              ) : summaryLines.length ? summaryLines.map((line, index) => (
+                <View key={`${index}-${line.slice(0, 12)}`} style={styles.aiBulletRow}>
+                  <Text style={styles.aiBullet}>✦</Text>
+                  <Text style={styles.aiBulletText}>{line}</Text>
+                </View>
+              )) : (
+                <Text style={styles.aiEmpty}>Tap “Summarize unread” to catch up on unread conversations without leaving this device.</Text>
+              )}
+            </View>
+            {summaryLines.length && !summarizing ? (
+              <Text style={styles.aiEngine}>Engine: {summaryEngine === "local-model" ? "your local model hook" : "on-device extractive summarizer"} · {summaryLines.length} highlights · {prefs.localModelUrl ? "local endpoint configured" : "no network"}</Text>
+            ) : null}
+            <AppButton title={summarizing ? "Summarizing…" : "Summarize unread"} onPress={() => void summarizeUnread()} loading={summarizing} disabled={summarizing} icon={<Ionicons name="sparkles" size={15} color="#FFFFFF" />} style={{ marginTop: 12 }} />
+            <Text style={styles.aiFootnote}>AI Helper is a Comfort & Privacy Lab opt-in. Turn it off any time in Settings.</Text>
           </View>
         </KeyboardAvoidingView>
       </Modal>
@@ -1440,6 +1817,39 @@ const styles = StyleSheet.create({
   content: { alignSelf: "center", width: "100%", padding: spacing.md, paddingTop: 16 },
   inboxHeader: { flexDirection: "row", alignItems: "center", justifyContent: "space-between", marginBottom: 15 },
   headerActions: { flexDirection: "row", alignItems: "center", gap: 10 },
+  aiPill: { flexDirection: "row", alignItems: "center", gap: 5, height: 32, paddingHorizontal: 10, borderRadius: 99, backgroundColor: colors.surface, borderWidth: 1, borderColor: colors.border },
+  aiPillOn: { backgroundColor: "rgba(6,182,212,0.10)", borderColor: "rgba(6,182,212,0.28)" },
+  aiPillText: { color: colors.textMuted, fontSize: 9, fontWeight: "700" },
+  splitRoot: { flexDirection: "row", width: "100%", maxWidth: 1180, alignSelf: "center" },
+  splitList: { width: 392, borderRightWidth: 1, borderRightColor: colors.border },
+  splitListFull: { flex: 1 },
+  splitThread: { flex: 1, minWidth: 0 },
+  splitEmpty: { flex: 1, alignItems: "center", justifyContent: "center", padding: 30, gap: 8 },
+  splitEmptyIcon: { width: 54, height: 54, borderRadius: 19, alignItems: "center", justifyContent: "center", backgroundColor: "rgba(124,58,237,0.12)", borderWidth: 1, borderColor: "rgba(167,139,250,0.22)", marginBottom: 3 },
+  topicBar: { paddingHorizontal: 12, paddingTop: 9, paddingBottom: 7, borderBottomWidth: 1, borderBottomColor: colors.border, backgroundColor: "rgba(9,9,11,0.35)" },
+  topicRail: { flexDirection: "row", gap: 6, paddingRight: 6 },
+  topicChip: { height: 28, paddingHorizontal: 11, borderRadius: 99, alignItems: "center", justifyContent: "center", backgroundColor: colors.surface, borderWidth: 1, borderColor: colors.border },
+  topicChipActive: { backgroundColor: "rgba(124,58,237,0.18)", borderColor: "rgba(167,139,250,0.45)" },
+  topicChipText: { color: colors.textMuted, fontSize: 9.5, fontWeight: "700" },
+  topicChipTextActive: { color: colors.violetLight },
+  topicHint: { color: colors.textQuiet, fontSize: 8.5, marginTop: 5 },
+  messageTopicTag: { alignSelf: "flex-start", paddingHorizontal: 7, paddingVertical: 2, borderRadius: 99, marginBottom: 5, backgroundColor: "rgba(167,139,250,0.18)" },
+  messageTopicText: { color: colors.violetLight, fontSize: 8.5, fontWeight: "800" },
+  composerMeta: { flexDirection: "row", alignItems: "center", flexWrap: "wrap", gap: 6, paddingHorizontal: 12, paddingTop: 8, paddingBottom: 2, borderTopWidth: 1, borderTopColor: colors.border },
+  metaChip: { flexDirection: "row", alignItems: "center", gap: 5, height: 27, paddingHorizontal: 9, borderRadius: 99, backgroundColor: colors.surface, borderWidth: 1, borderColor: colors.border },
+  metaChipActive: { backgroundColor: "rgba(251,113,133,0.12)", borderColor: "rgba(251,113,133,0.35)" },
+  metaChipText: { color: colors.textMuted, fontSize: 8.5, fontWeight: "700" },
+  composerPrivacy: { color: colors.textQuiet, fontSize: 8, flexShrink: 1, marginLeft: "auto" },
+  aiSheet: { width: "100%", maxWidth: 560, alignSelf: "center", padding: 18, paddingBottom: 24, borderTopLeftRadius: 25, borderTopRightRadius: 25, backgroundColor: colors.background, borderWidth: 1, borderColor: colors.border },
+  aiSub: { color: colors.textMuted, fontSize: 9.5, lineHeight: 14, marginTop: 5 },
+  aiSummaryBox: { marginTop: 13, padding: 13, borderRadius: 16, backgroundColor: colors.surface, borderWidth: 1, borderColor: colors.border, gap: 8, minHeight: 92 },
+  aiLoadingRow: { flexDirection: "row", alignItems: "center", gap: 7 },
+  aiEmpty: { color: colors.textMuted, fontSize: 10, lineHeight: 15, flex: 1 },
+  aiBulletRow: { flexDirection: "row", alignItems: "flex-start", gap: 7 },
+  aiBullet: { color: colors.cyan, fontSize: 10, marginTop: 1 },
+  aiBulletText: { flex: 1, color: colors.text, fontSize: 10.5, lineHeight: 16 },
+  aiEngine: { color: colors.textQuiet, fontSize: 8.5, marginTop: 8 },
+  aiFootnote: { color: colors.textQuiet, fontSize: 8.5, lineHeight: 13, marginTop: 9, textAlign: "center" },
   headerIconButton: { width: 38, height: 38, borderRadius: 14, alignItems: "center", justifyContent: "center", backgroundColor: colors.surface, borderWidth: 1, borderColor: colors.border },
   overline: { color: colors.textQuiet, fontSize: 8, letterSpacing: 1.5, fontWeight: "700", marginBottom: 4 },
   pageTitle: { color: colors.text, fontSize: 30, letterSpacing: -1.2, fontWeight: "800" },
@@ -1483,6 +1893,14 @@ const styles = StyleSheet.create({
   demoChats: { borderRadius: 19, overflow: "hidden" },
   conversationRow: { flexDirection: "row", alignItems: "center", paddingHorizontal: 13, paddingVertical: 11, gap: 12, borderBottomWidth: 1, borderColor: colors.border },
   conversationRowPressed: { backgroundColor: "rgba(124,58,237,0.10)" },
+  conversationRowActive: { backgroundColor: "rgba(124,58,237,0.12)" },
+  requestTag: { paddingHorizontal: 6, paddingVertical: 2, borderRadius: 99, backgroundColor: "rgba(251,191,36,0.14)", borderWidth: 1, borderColor: "rgba(251,191,36,0.3)" },
+  requestTagText: { color: colors.amber, fontSize: 7.5, fontWeight: "800", letterSpacing: 0.2 },
+  requestActions: { flexDirection: "row", gap: 7, marginTop: 8 },
+  requestAccept: { flexDirection: "row", alignItems: "center", gap: 4, height: 28, paddingHorizontal: 11, borderRadius: 99, backgroundColor: colors.violet },
+  requestAcceptText: { color: "#FFFFFF", fontSize: 9, fontWeight: "800" },
+  requestBlock: { flexDirection: "row", alignItems: "center", gap: 4, height: 28, paddingHorizontal: 11, borderRadius: 99, backgroundColor: "rgba(251,113,133,0.10)", borderWidth: 1, borderColor: "rgba(251,113,133,0.28)" },
+  requestBlockText: { color: colors.rose, fontSize: 9, fontWeight: "800" },
   conversationCopy: { flex: 1, minWidth: 0 },
   conversationTitleRow: { flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 8 },
   conversationNameWrap: { flex: 1, minWidth: 0, flexDirection: "row", alignItems: "center", gap: 6 },

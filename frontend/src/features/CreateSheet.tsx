@@ -287,7 +287,7 @@ export function CreateSheet({
               ) : !image ? <Pressable onPress={() => void chooseImage()} style={styles.uploadPlaceholder}><LinearGradient colors={["rgba(124,58,237,0.12)", "rgba(6,182,212,0.08)"]} style={StyleSheet.absoluteFill} /><View style={styles.uploadIcon}><Ionicons name="images-outline" size={21} color={colors.violetLight} /></View><Text style={styles.uploadTitle}>Add a photo</Text><Text style={styles.uploadCopy}>Pick a moment from your camera roll</Text><View style={styles.uploadButton}><Ionicons name="add" size={14} color={colors.text} /><Text style={styles.uploadButtonText}>Choose photo</Text></View></Pressable> : null}
             </View>
             <Text style={styles.editorLabel}>MAKE IT YOURS</Text>
-            <View style={styles.editorTools}>
+            <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={styles.editorTools}>
               {[
                 { label: "Trim", icon: "cut-outline" as const },
                 { label: "Captions", icon: "text-outline" as const },
@@ -295,8 +295,8 @@ export function CreateSheet({
                 { label: "Effects", icon: "color-wand-outline" as const },
                 { label: "Tag people", icon: "person-add-outline" as const },
                 { label: "Location", icon: "location-outline" as const }
-              ].map((tool) => <Pressable key={tool.label} onPress={() => setEditorTool((value) => value === tool.label ? "" : tool.label)} style={[styles.toolButton, editorTool === tool.label && styles.toolActive]}><Ionicons name={tool.icon} size={17} color={editorTool === tool.label ? colors.violetLight : colors.textMuted} /><Text style={[styles.toolText, editorTool === tool.label && { color: colors.text }]}>{tool.label}</Text></Pressable>)}
-            </View>
+              ].map((tool) => <Pressable key={tool.label} onPress={() => setEditorTool((value) => value === tool.label ? "" : tool.label)} style={[styles.toolButton, editorTool === tool.label && styles.toolActive]}><Ionicons name={tool.icon} size={13} color={editorTool === tool.label ? colors.violetLight : colors.textMuted} /><Text style={[styles.toolText, editorTool === tool.label && { color: colors.text }]}>{tool.label}</Text></Pressable>)}
+            </ScrollView>
             {editorTool ? <Text style={styles.toolHint}>{editorTool === "Tag people" ? "Type @ in your caption and choose an account to mention." : `${editorTool} tools are available when editing video in the full creator studio.`}</Text> : null}
             <View style={styles.aiRow}><View style={styles.aiIcon}><Ionicons name="sparkles" size={15} color={colors.cyan} /></View><View style={{ flex: 1 }}><Text style={styles.aiTitle}>AI-generated content</Text><Text style={styles.aiCopy}>Label this post if it was made with generative AI.</Text></View><Pressable onPress={() => setAiGenerated((value) => !value)} style={[styles.toggle, aiGenerated && styles.toggleOn]}><View style={[styles.toggleThumb, aiGenerated && styles.toggleThumbOn]} /></Pressable></View>
             {mode === "Reel" ? <View style={styles.trialCard}><Ionicons name="flask-outline" size={17} color={colors.violetLight} /><View style={{ flex: 1 }}><Text style={styles.aiTitle}>Your Reels · {Math.min(reelCount, 2)}/2</Text><Text style={styles.aiCopy}>{reelCount >= 2 ? "You’ve reached your two-Reel limit." : "Share a video clip. You can create up to two Reels."}</Text></View><Pill label={reelCount >= 2 ? "FULL" : "2 MAX"} active /></View> : null}
@@ -343,24 +343,24 @@ const styles = StyleSheet.create({
   audience: { flexDirection: "row", alignItems: "center", gap: 4, marginLeft: "auto", paddingHorizontal: 8, paddingVertical: 7, borderRadius: 10, borderWidth: 1, borderColor: colors.border, backgroundColor: colors.surface },
   audienceText: { color: colors.textMuted, fontSize: 8, fontWeight: "600" },
   audienceCompact: { marginLeft: 45, marginTop: 4 },
-  captionInput: { minHeight: 78, maxHeight: 150, color: colors.text, fontSize: 12, lineHeight: 19, marginTop: 13, paddingTop: 0 },
-  uploadPlaceholder: { minHeight: 140, overflow: "hidden", borderWidth: 1, borderStyle: "dashed", borderColor: "rgba(167,139,250,0.28)", borderRadius: 15, alignItems: "center", justifyContent: "center", paddingVertical: 15 },
+  captionInput: { minHeight: 62, maxHeight: 132, color: colors.text, fontSize: 12, lineHeight: 19, marginTop: 10, paddingTop: 0 },
+  uploadPlaceholder: { minHeight: 108, overflow: "hidden", borderWidth: 1, borderStyle: "dashed", borderColor: "rgba(167,139,250,0.28)", borderRadius: 15, alignItems: "center", justifyContent: "center", paddingVertical: 15 },
   uploadIcon: { width: 38, height: 38, borderRadius: 13, backgroundColor: "rgba(124,58,237,0.14)", alignItems: "center", justifyContent: "center" },
   uploadTitle: { color: colors.text, fontSize: 10, fontWeight: "700", marginTop: 7 },
   uploadCopy: { color: colors.textQuiet, fontSize: 8, marginTop: 3 },
   uploadButton: { flexDirection: "row", alignItems: "center", gap: 3, paddingHorizontal: 9, paddingVertical: 6, backgroundColor: colors.surfaceElevated, borderRadius: 8, marginTop: 9 },
   uploadButtonText: { color: colors.text, fontSize: 8, fontWeight: "600" },
-  imagePreviewWrap: { height: 210, overflow: "hidden", borderRadius: 14, marginBottom: 4 },
+  imagePreviewWrap: { height: 168, overflow: "hidden", borderRadius: 14, marginBottom: 4 },
   imagePreview: { width: "100%", height: "100%" },
   videoPreview: { minHeight: 76, flexDirection: "row", alignItems: "center", gap: 12, padding: 12, borderRadius: 14, backgroundColor: colors.surface, borderWidth: 1, borderColor: colors.border },
   removeImage: { position: "absolute", right: 9, top: 9, width: 27, height: 27, borderRadius: 10, alignItems: "center", justifyContent: "center", backgroundColor: "rgba(9,9,11,0.65)" },
-  editorLabel: { color: colors.textQuiet, letterSpacing: 1.1, fontSize: 8, fontWeight: "700", marginTop: 17, marginBottom: 9 },
-  editorTools: { flexDirection: "row", flexWrap: "wrap", gap: 7 },
-  toolButton: { minWidth: "31%", flexGrow: 1, flexDirection: "row", alignItems: "center", gap: 7, padding: 10, borderRadius: 12, backgroundColor: colors.surface, borderWidth: 1, borderColor: colors.border },
-  toolActive: { backgroundColor: "rgba(124,58,237,0.12)", borderColor: "rgba(167,139,250,0.28)" },
-  toolText: { color: colors.textMuted, fontSize: 8, fontWeight: "600" },
-  toolHint: { color: colors.textQuiet, fontSize: 8, lineHeight: 13, marginTop: 7 },
-  aiRow: { flexDirection: "row", alignItems: "center", gap: 10, paddingVertical: 14, marginTop: 8, borderBottomWidth: 1, borderColor: colors.border },
+  editorLabel: { color: colors.textQuiet, letterSpacing: 1.1, fontSize: 8, fontWeight: "700", marginTop: 11, marginBottom: 7 },
+  editorTools: { flexDirection: "row", alignItems: "center", gap: 6, paddingRight: 8 },
+  toolButton: { flexDirection: "row", alignItems: "center", gap: 5, paddingHorizontal: 11, height: 32, borderRadius: 99, backgroundColor: colors.surface, borderWidth: 1, borderColor: colors.border },
+  toolActive: { backgroundColor: "rgba(124,58,237,0.14)", borderColor: "rgba(167,139,250,0.34)" },
+  toolText: { color: colors.textMuted, fontSize: 9, fontWeight: "700" },
+  toolHint: { color: colors.textQuiet, fontSize: 8, lineHeight: 13, marginTop: 6 },
+  aiRow: { flexDirection: "row", alignItems: "center", gap: 10, paddingVertical: 9, marginTop: 4, borderBottomWidth: 1, borderColor: colors.border },
   aiIcon: { width: 30, height: 30, borderRadius: 11, backgroundColor: "rgba(6,182,212,0.12)", alignItems: "center", justifyContent: "center" },
   aiTitle: { color: colors.text, fontSize: 9, fontWeight: "700" },
   aiCopy: { color: colors.textQuiet, fontSize: 8, lineHeight: 12, marginTop: 3 },
@@ -368,7 +368,7 @@ const styles = StyleSheet.create({
   toggleOn: { backgroundColor: colors.violet },
   toggleThumb: { width: 15, height: 15, borderRadius: 8, backgroundColor: "#FFFFFF" },
   toggleThumbOn: { alignSelf: "flex-end" },
-  trialCard: { flexDirection: "row", alignItems: "center", gap: 9, paddingVertical: 13, borderBottomWidth: 1, borderColor: colors.border },
+  trialCard: { flexDirection: "row", alignItems: "center", gap: 9, paddingVertical: 9, borderBottomWidth: 1, borderColor: colors.border },
   bottomActions: { flexDirection: "row", gap: 10, paddingTop: 13, alignItems: "center" },
   draftButton: { height: 48, flexDirection: "row", alignItems: "center", gap: 6, paddingHorizontal: 10 },
   draftText: { color: colors.textMuted, fontSize: 9, fontWeight: "600" },

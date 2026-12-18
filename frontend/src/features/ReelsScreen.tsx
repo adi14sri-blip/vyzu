@@ -50,6 +50,7 @@ import {
   type ReelItem,
   type UserProfile
 } from "../services/api";
+import { usePreferences } from "../services/preferences";
 import { colors } from "../theme/tokens";
 
 const PRESET_TOPICS = ["Reels", "Video", "Dance", "Music", "Animation", "Cats", "Food", "Art", "Film"];
@@ -71,7 +72,8 @@ export function ReelsScreen({
   user,
   onSignIn,
   onCreateReel,
-  onReelsCountChange
+  onReelsCountChange,
+  onOpenSettings
 }: {
   onNotice: (message: string) => void;
   authenticated: boolean;
@@ -79,7 +81,9 @@ export function ReelsScreen({
   onSignIn: () => void;
   onCreateReel: () => void;
   onReelsCountChange: (count: number) => void;
+  onOpenSettings: () => void;
 }) {
+  const { prefs, update, recordReelView: recordLocalReelView } = usePreferences();
   const [reels, setReels] = useState<ReelItem[]>([]);
   const [serverTopics, setServerTopics] = useState<string[]>([]);
   const [topic, setTopic] = useState<string | null>(null);
@@ -93,7 +97,8 @@ export function ReelsScreen({
   const [muted, setMuted] = useState(Platform.OS === "web");
   const [progress, setProgress] = useState(0);
   const [clearMode, setClearMode] = useState(false);
-  const [autoScroll, setAutoScroll] = useState(false);
+  const autoScroll = prefs.reelsAutoScroll;
+  const [showLimitGate, setShowLimitGate] = useState(false);
   const [showTuner, setShowTuner] = useState(false);
   const [liveVisible, setLiveVisible] = useState(false);
   const [chatOpen, setChatOpen] = useState(false);
@@ -279,6 +284,11 @@ export function ReelsScreen({
     };
   }, [reel?.id, socketReady]);
 
+  // Anti-addiction daily counter (stored only on this device).
+  useEffect(() => {
+    if (authenticated && reel?.id) recordLocalReelView(reel.id);
+  }, [authenticated, recordLocalReelView, reel?.id]);
+
   useEffect(() => {
     if (!reel) return;
     const postId = reel.id;
@@ -310,14 +320,26 @@ export function ReelsScreen({
     return () => clearTimeout(timer);
   }, [reel?.id, authenticated]);
 
+  const todayKey = new Date().toISOString().slice(0, 10);
+  const todayIds = prefs.reelDayKey === todayKey ? prefs.reelDayIds : [];
+  const dailyLimitReached = authenticated && todayIds.length >= prefs.reelsDailyLimit;
+
   useEffect(() => {
     if (!autoScroll || !reel || paused || clearMode || liveVisible || commentsPost || chatOpen) return;
     if (!authenticated && guestQuota?.requiresSignIn) return;
     const timer = setInterval(() => {
-      setIndex((value) => (reels.length ? (value + 1) % reels.length : 0));
+      setIndex((value) => {
+        const target = reels.length ? (value + 1) % reels.length : 0;
+        const nextReel = reels[target];
+        if (authenticated && nextReel && todayIds.length >= prefs.reelsDailyLimit && !todayIds.includes(nextReel.id)) {
+          setShowLimitGate(true);
+          return value;
+        }
+        return target;
+      });
     }, 15_000);
     return () => clearInterval(timer);
-  }, [autoScroll, paused, clearMode, liveVisible, commentsPost, chatOpen, reels.length, reel?.id, authenticated, guestQuota?.requiresSignIn]);
+  }, [autoScroll, paused, clearMode, liveVisible, commentsPost, chatOpen, reels.length, reel?.id, authenticated, guestQuota?.requiresSignIn, todayIds, prefs.reelsDailyLimit]);
 
   const popHeart = () => {
     heartScale.value = withSequence(
@@ -512,15 +534,28 @@ export function ReelsScreen({
     return false;
   }, [authenticated, guestQuota?.requiresSignIn]);
 
+  const guardDailyLimit = useCallback((target: ReelItem | undefined) => {
+    if (!authenticated || !target) return false;
+    if (todayIds.length >= prefs.reelsDailyLimit && !todayIds.includes(target.id)) {
+      setShowLimitGate(true);
+      return true;
+    }
+    return false;
+  }, [authenticated, prefs.reelsDailyLimit, todayIds]);
+
   const next = useCallback(() => {
     if (!reels.length || guardGuestLimit()) return;
+    const target = reels[(index + 1) % reels.length];
+    if (guardDailyLimit(target)) return;
     setIndex((value) => (value + 1) % reels.length);
-  }, [guardGuestLimit, reels.length]);
+  }, [guardDailyLimit, guardGuestLimit, index, reels]);
 
   const previous = useCallback(() => {
     if (!reels.length || guardGuestLimit()) return;
+    const target = reels[(index - 1 + reels.length) % reels.length];
+    if (guardDailyLimit(target)) return;
     setIndex((value) => (value - 1 + reels.length) % reels.length);
-  }, [guardGuestLimit, reels.length]);
+  }, [guardDailyLimit, guardGuestLimit, index, reels]);
 
   const swipe = Gesture.Pan()
     .activeOffsetY([-12, 12])
@@ -616,7 +651,8 @@ export function ReelsScreen({
 
         {reel && !clearMode ? (
           <>
-            <LinearGradient colors={["rgba(0,0,0,0.55)", "transparent", "rgba(0,0,0,0.72)"]} style={StyleSheet.absoluteFill} pointerEvents="none" />
+            <LinearGradient colors={["rgba(0,0,0,0.52)", "transparent"]} style={styles.topScrim} pointerEvents="none" />
+            <LinearGradient colors={["transparent", "rgba(10,12,20,0.88)"]} locations={[0, 1]} style={styles.bottomScrim} pointerEvents="none" />
 
             <View style={styles.reelTopBar}>
               <Pressable onPress={() => setShowTuner((value) => !value)} style={styles.tunerButton} accessibilityLabel="Choose reel topics">
@@ -830,19 +866,37 @@ export function ReelsScreen({
             <Text style={styles.clearExitText}>Tap anywhere to exit clear mode</Text>
           </Pressable>
         ) : null}
+
+        {authenticated && showLimitGate ? (
+          <View style={styles.limitGate}>
+            <View style={styles.limitGateCard}>
+              <View style={styles.limitGateIcon}><Ionicons name="hourglass-outline" size={24} color={colors.cyan} /></View>
+              <Text style={styles.limitGateTitle}>That’s {prefs.reelsDailyLimit} reels for today</Text>
+              <Text style={styles.limitGateCopy}>You set this daily limit yourself — a gentle nudge to step away. It resets at midnight, or you can raise it any time in Settings → Comfort &amp; Privacy Lab.</Text>
+              <View style={styles.limitGateActions}>
+                <AppButton title="Keep watching · +5" variant="secondary" onPress={() => { update({ reelsDailyLimit: Math.min(200, prefs.reelsDailyLimit + 5) }); setShowLimitGate(false); }} style={{ flex: 1 }} />
+                <AppButton title="Settings" onPress={() => { setShowLimitGate(false); onOpenSettings(); }} style={{ flex: 1 }} />
+              </View>
+              <Pressable onPress={() => setShowLimitGate(false)} style={styles.limitGateDismiss}><Text style={styles.limitGateDismissText}>Not now</Text></Pressable>
+            </View>
+          </View>
+        ) : null}
       </View>
 
       <GlassSurface intensity={22} style={styles.reelFooterControls}>
-        <Pressable onPress={() => setAutoScroll((value) => !value)} style={styles.footerToggle}>
+        <Pressable onPress={() => update({ reelsAutoScroll: !autoScroll })} style={styles.footerToggle}>
           <Ionicons name={autoScroll ? "play-skip-forward" : "play-skip-forward-outline"} size={16} color={autoScroll ? colors.cyan : colors.textMuted} />
           <Text style={[styles.footerToggleText, autoScroll && { color: colors.cyan }]}>Auto-scroll {autoScroll ? "on" : "off"}</Text>
         </Pressable>
         <Text style={styles.swipeHint}>
           {!authenticated && guestQuota?.requiresSignIn
             ? "Free preview limit reached · Sign in to keep watching"
-            : `${ownReels > 0 ? `${ownReels} of your reels · ` : ""}Swipe up for more`}
+            : authenticated
+              ? `${todayIds.length}/${prefs.reelsDailyLimit} today · ${ownReels > 0 ? `${ownReels} of yours · ` : ""}Swipe up`
+              : `${ownReels > 0 ? `${ownReels} of your reels · ` : ""}Swipe up for more`}
         </Text>
         <View style={styles.footerActions}>
+          <Pressable onPress={onOpenSettings} style={styles.footerIconButton} accessibilityLabel="Open Reels settings"><Ionicons name="options-outline" size={18} color={colors.text} /></Pressable>
           <Pressable onPress={onCreateReel} style={styles.footerIconButton} accessibilityLabel="Create a reel">
             <Ionicons name="add-circle-outline" size={19} color={colors.text} />
           </Pressable>
@@ -975,5 +1029,15 @@ const styles = StyleSheet.create({
   footerToggleText: { color: colors.textMuted, fontSize: 9 },
   swipeHint: { color: colors.textQuiet, fontSize: 9, flexShrink: 1, marginHorizontal: 6 },
   footerActions: { flexDirection: "row", alignItems: "center", gap: 4 },
-  footerIconButton: { width: 28, height: 28, borderRadius: 9, alignItems: "center", justifyContent: "center" }
+  footerIconButton: { width: 28, height: 28, borderRadius: 9, alignItems: "center", justifyContent: "center" },
+  topScrim: { position: "absolute", top: 0, left: 0, right: 0, height: 150, zIndex: 2 },
+  bottomScrim: { position: "absolute", bottom: 0, left: 0, right: 0, height: 330, zIndex: 2 },
+  limitGate: { position: "absolute", top: 0, left: 0, right: 0, bottom: 0, zIndex: 36, alignItems: "center", justifyContent: "center", padding: 18, backgroundColor: "rgba(6,8,14,0.72)" },
+  limitGateCard: { width: "100%", maxWidth: 390, padding: 18, borderRadius: 22, alignItems: "center", backgroundColor: "rgba(17,17,22,0.96)", borderWidth: 1, borderColor: "rgba(255,255,255,0.12)" },
+  limitGateIcon: { width: 48, height: 48, borderRadius: 17, backgroundColor: "rgba(6,182,212,0.12)", alignItems: "center", justifyContent: "center", marginBottom: 10 },
+  limitGateTitle: { color: "#FFFFFF", fontSize: 16, fontWeight: "800", textAlign: "center" },
+  limitGateCopy: { color: "rgba(255,255,255,0.68)", fontSize: 10.5, lineHeight: 16, textAlign: "center", marginTop: 7 },
+  limitGateActions: { flexDirection: "row", gap: 8, marginTop: 14, width: "100%" },
+  limitGateDismiss: { marginTop: 11, paddingVertical: 5, paddingHorizontal: 12 },
+  limitGateDismissText: { color: "rgba(255,255,255,0.6)", fontSize: 10, fontWeight: "700" }
 });
