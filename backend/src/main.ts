@@ -27,6 +27,16 @@ async function main() {
   app.use(helmet());
   app.use(cors({ origin: config.WEB_ORIGIN, credentials: true }));
   app.use(express.json({ limit: "1mb" }));
+  app.get("/", (_request, response) => {
+    response.json({
+      name: "Vyzu API",
+      status: "ok",
+      version: "v1",
+      health: "/v1/health",
+      note: "This host serves the Vyzu API only. Use the /v1 routes from the Vyzu client."
+    });
+  });
+  app.get("/health", (_request, response) => response.json({ status: "ok" }));
   app.use("/v1", redisRateLimit({ windowMs: 60_000, limit: 120, namespace: "api" }));
   app.use("/v1", apiRouter);
   app.use("/v1", (_request, response) => response.status(404).json({ error: "Route not found" }));
