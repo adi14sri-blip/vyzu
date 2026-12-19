@@ -16,6 +16,7 @@
     "test": "tsx --test backend/test/*.test.ts",
     "worker:media": "npm run worker:media -w @vyzu/backend",
     "inbox:verify": "npm run inbox:verify -w @vyzu/backend",
+    "discord:register": "npm run discord:register -w @vyzu/backend",
     "db:generate": "prisma generate --schema backend/prisma/schema.prisma",
     "db:validate": "prisma validate --schema backend/prisma/schema.prisma",
     "db:migrate": "prisma migrate dev --schema backend/prisma/schema.prisma",

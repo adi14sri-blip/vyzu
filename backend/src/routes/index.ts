@@ -1,6 +1,7 @@
 import { Router } from "express";
 import { authenticate } from "../auth";
 import { authRouter } from "./auth.routes";
+import { discordAuthRouter } from "./discord-auth.routes";
 import { feedRouter } from "./feed.routes";
 import { mediaPublicRouter, mediaRouter, mediaStreamRouter } from "./media.routes";
 import { postsRouter } from "./posts.routes";
@@ -14,6 +15,7 @@ import { publicReelsRouter, reelsRouter, reelMediaProxyRouter } from "./reels.ro
 export const apiRouter = Router();
 
 apiRouter.get("/health", (_request, response) => response.json({ status: "ok" }));
+apiRouter.use("/auth/discord", discordAuthRouter);
 apiRouter.use("/auth", authRouter);
 apiRouter.use("/feed", authenticate, feedRouter);
 apiRouter.use("/posts", authenticate, postsRouter);

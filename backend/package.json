@@ -10,7 +10,8 @@
     "build": "prisma generate --schema prisma/schema.prisma --config ../prisma.config.ts && tsc -p tsconfig.json",
     "start": "node dist/main.js",
     "typecheck": "tsc --noEmit -p tsconfig.json",
-    "inbox:verify": "tsx src/scripts/verify-inbox.ts"
+    "inbox:verify": "tsx src/scripts/verify-inbox.ts",
+    "discord:register": "tsx scripts/register-discord-commands.ts"
   },
   "dependencies": {
     "@aws-sdk/client-s3": "^3.922.0",
