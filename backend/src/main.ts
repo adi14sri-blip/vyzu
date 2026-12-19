@@ -12,6 +12,7 @@ import { registerRealtime } from "./realtime";
 import { setRealtimeServer } from "./realtime-bus";
 import { redisRateLimit } from "./rate-limit";
 import { apiRouter } from "./routes";
+import { discordInteractionsHandler } from "./routes/discord.routes";
 import { syncPixelfedReels } from "./pixelfed.service";
 import { startInboxIntegrations, stopInboxIntegrations } from "./inbox-integrations";
 import { mediaQueue } from "./workers/media.queue";
@@ -31,6 +32,13 @@ async function main() {
   app.set("json replacer", (_key: string, value: unknown) => typeof value === "bigint" ? value.toString() : value);
   app.use(helmet());
   app.use(cors({ origin: corsOrigin, credentials: true }));
+  // Discord signs the exact raw body, so this route must read raw bytes before
+  // the global JSON parser runs. All other routes keep the JSON parser below.
+  app.post(
+    "/v1/discord/interactions",
+    express.raw({ type: () => true, limit: "1mb" }),
+    discordInteractionsHandler
+  );
   app.use(express.json({ limit: "1mb" }));
   app.get("/", (_request, response) => {
     response.json({

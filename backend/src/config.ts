@@ -28,6 +28,9 @@ const envSchema = z.object({
   WEB_ORIGIN: z.string().url().default("http://localhost:8081"),
   // Extra comma-separated origins allowed by CORS (e.g. the Render Static Site).
   ALLOWED_ORIGINS: optionalEnvString,
+  // Discord application credentials for the Interactions endpoint.
+  DISCORD_APP_ID: optionalEnvString,
+  DISCORD_PUBLIC_KEY: optionalEnvString,
   S3_ENDPOINT: z.string().url().optional(),
   S3_REGION: z.string().default("us-east-1"),
   S3_BUCKET: z.string().default("vyzu-media"),
