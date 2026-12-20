@@ -5,13 +5,18 @@ import { getAuthenticatedUser } from "../auth";
 import { prisma } from "../db";
 import { HttpError } from "../errors";
 import { rankFeed } from "../feed.service";
+import { getBlueskyFeed } from "../bluesky.service";
 import { getPeerTubeFeed } from "../peertube.service";
+import { getPixabayFeed } from "../pixabay.service";
 import { redisRateLimit } from "../rate-limit";
 
 export const feedRouter = Router();
 
 const peerTubeFeedLimiter = redisRateLimit({ windowMs: 60_000, limit: 60, namespace: "peertube-feed" });
 const peerTubeReportLimiter = redisRateLimit({ windowMs: 10 * 60_000, limit: 40, namespace: "peertube-report" });
+const blueskyFeedLimiter = redisRateLimit({ windowMs: 60_000, limit: 60, namespace: "bluesky-feed" });
+const pixabayFeedLimiter = redisRateLimit({ windowMs: 60_000, limit: 60, namespace: "pixabay-feed" });
+const externalReportLimiter = redisRateLimit({ windowMs: 10 * 60_000, limit: 40, namespace: "external-report" });
 
 /** GET /v1/feed/peertube — authenticated, server-filtered PeerTube feed. */
 feedRouter.get("/peertube", peerTubeFeedLimiter, async (request, response) => {
@@ -22,6 +27,30 @@ feedRouter.get("/peertube", peerTubeFeedLimiter, async (request, response) => {
   });
   if (!account) throw new HttpError(401, "User account is unavailable");
   const feed = await getPeerTubeFeed({ ageTier: account.ageTier });
+  response.json(feed);
+});
+
+/** GET /v1/feed/bluesky — authenticated, server-filtered public Bluesky feed. */
+feedRouter.get("/bluesky", blueskyFeedLimiter, async (request, response) => {
+  const user = getAuthenticatedUser(request);
+  const account = await prisma.user.findFirst({
+    where: { id: user.id, deletedAt: null },
+    select: { ageTier: true }
+  });
+  if (!account) throw new HttpError(401, "User account is unavailable");
+  const feed = await getBlueskyFeed({ ageTier: account.ageTier });
+  response.json(feed);
+});
+
+/** GET /v1/feed/pixabay — optional Pixabay source; returns { configured: false } when unset. */
+feedRouter.get("/pixabay", pixabayFeedLimiter, async (request, response) => {
+  const user = getAuthenticatedUser(request);
+  const account = await prisma.user.findFirst({
+    where: { id: user.id, deletedAt: null },
+    select: { ageTier: true }
+  });
+  if (!account) throw new HttpError(401, "User account is unavailable");
+  const feed = await getPixabayFeed({ ageTier: account.ageTier });
   response.json(feed);
 });
 
@@ -44,6 +73,29 @@ feedRouter.post("/peertube/report", peerTubeReportLimiter, async (request, respo
       targetType: "PEERTUBE",
       targetId,
       reason: input.reason ?? "PEERTUBE_REPORT"
+    }
+  });
+  response.status(201).json({ reported: true });
+});
+
+const externalReportSchema = z.object({
+  source: z.enum(["BLUESKY", "PEERTUBE"]),
+  id: z.string().trim().min(1).max(128).regex(/^[A-Za-z0-9:._~-]+$/),
+  url: z.string().trim().url().max(500).optional(),
+  reason: z.string().trim().min(1).max(80).optional()
+});
+
+/** POST /v1/feed/external/report — logs a moderation flag for an external Bluesky/PeerTube item. */
+feedRouter.post("/external/report", externalReportLimiter, async (request, response) => {
+  const viewer = getAuthenticatedUser(request);
+  const input = externalReportSchema.parse(request.body);
+  await prisma.report.create({
+    data: {
+      reporterId: viewer.id,
+      targetType: input.source,
+      targetId: input.id,
+      reason: input.reason ?? `${input.source}_REPORT`,
+      details: input.url ? `Source URL: ${input.url}`.slice(0, 2000) : null
     }
   });
   response.status(201).json({ reported: true });

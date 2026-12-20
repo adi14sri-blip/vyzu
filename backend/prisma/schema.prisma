@@ -182,6 +182,7 @@ enum ReportTargetType {
   EVENT
   LIVE_ROOM
   PEERTUBE
+  BLUESKY
 }
 
 /**

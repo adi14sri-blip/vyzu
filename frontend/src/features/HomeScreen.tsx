@@ -22,15 +22,20 @@ import Animated, { FadeInDown } from "react-native-reanimated";
 import { AppButton, Avatar, BrandHeader, GlassCard, GlassSurface, SectionHeading, Surface } from "../components/Primitives";
 import { demoPeople, demoPosts } from "./demo-data";
 import { AgeVerifierModal } from "./AgeVerifierModal";
+import { BlueskyPostCard } from "./BlueskyPostCard";
 import { PeerTubePlayer } from "./PeerTubePlayer";
-import type { FeedPost, ReelItem, UserProfile } from "../services/api";
+import type { BlueskyFeedItem, FeedPost, ReelItem, UserProfile } from "../services/api";
 import {
+  fetchBlueskyFeed,
   fetchMediaPlayback,
   fetchPeerTubeFeed,
   getApiUrl,
+  getReportedBlueskyIds,
   getReportedPeerTubeIds,
+  rememberReportedBlueskyId,
   rememberReportedPeerTubeId,
   removeReaction,
+  reportBlueskyPost,
   reportPeerTubeVideo,
   updateReaction
 } from "../services/api";
@@ -44,6 +49,9 @@ const postArts = [
   { colors: ["#40130C", "#9A3412", "#713F12"], line: "Made with\na little love.", label: "SUNDAY TABLE", tag: "GOOD FOOD" }
 ] as const;
 const reactions = ["❤️", "🥰", "👏", "😂", "✨", "🙌"];
+type HomeFeedEntry =
+  | { kind: "post"; key: string; post: FeedPost }
+  | { kind: "bluesky"; key: string; post: BlueskyFeedItem };
 const imagePostArtworkStyle: ImageStyle = {
   height: 188,
   borderRadius: 16,
@@ -216,11 +224,14 @@ export function HomeScreen({
   const [searchQuery, setSearchQuery] = useState("");
   const [feedFilter, setFeedFilter] = useState<"following" | "close" | "topics">("following");
   const [peerTubeItems, setPeerTubeItems] = useState<ReelItem[]>([]);
+  const [blueskyItems, setBlueskyItems] = useState<BlueskyFeedItem[]>([]);
   const [playingPeerId, setPlayingPeerId] = useState<string | null>(null);
   const [ageGateVisible, setAgeGateVisible] = useState(false);
   const [reportingPeerId, setReportingPeerId] = useState<string | null>(null);
+  const [reportingBlueskyId, setReportingBlueskyId] = useState<string | null>(null);
   const pendingPeerPlayRef = useRef<string | null>(null);
-  const listRef = useRef<FlatList<FeedPost>>(null);
+  const pendingBlueskyUrlRef = useRef<string | null>(null);
+  const listRef = useRef<FlatList<HomeFeedEntry>>(null);
   const scrollOffsetRef = useRef(0);
   const viewportHeightRef = useRef(0);
   const { prefs } = usePreferences();
@@ -255,11 +266,7 @@ export function HomeScreen({
     scrollOffsetRef.current = event.nativeEvent.contentOffset.y;
   }, []);
 
-  const renderPost = useCallback(({ item, index }: ListRenderItemInfo<FeedPost>) => (
-    <PostCard post={item} index={index} authenticated={authenticated} onComment={onComment} onNotice={onNotice} />
-  ), [authenticated, onComment, onNotice]);
-
-  const keyExtractor = useCallback((item: FeedPost) => item.id, []);
+  const keyExtractor = useCallback((item: HomeFeedEntry) => item.key, []);
 
   useEffect(() => {
     if (!authenticated || !user || user.ageTier === "UNDER_13") {
@@ -271,6 +278,24 @@ export function HomeScreen({
       if (!active) return;
       const hidden = new Set(hiddenIds);
       setPeerTubeItems((feed?.items ?? []).filter((item) => !hidden.has(item.id)));
+    });
+    return () => { active = false; };
+  }, [authenticated, user?.id, user?.ageTier]);
+
+  useEffect(() => {
+    if (!authenticated || !user || user.ageTier === "UNDER_13") {
+      setBlueskyItems([]);
+      return;
+    }
+    let active = true;
+    void Promise.all([fetchBlueskyFeed().catch(() => null), getReportedBlueskyIds()]).then(([feed, hiddenIds]) => {
+      if (!active) return;
+      if (feed?.reason === "UNDER_13_RESTRICTED") {
+        setBlueskyItems([]);
+        return;
+      }
+      const hidden = new Set(hiddenIds);
+      setBlueskyItems((feed?.items ?? []).filter((item) => !hidden.has(item.id)));
     });
     return () => { active = false; };
   }, [authenticated, user?.id, user?.ageTier]);
@@ -301,6 +326,7 @@ export function HomeScreen({
 
   const closeAgeGate = () => {
     pendingPeerPlayRef.current = null;
+    pendingBlueskyUrlRef.current = null;
     setAgeGateVisible(false);
   };
 
@@ -310,8 +336,45 @@ export function HomeScreen({
       const pending = pendingPeerPlayRef.current;
       pendingPeerPlayRef.current = null;
       if (pending) setPlayingPeerId(pending);
+      const pendingBlueskyUrl = pendingBlueskyUrlRef.current;
+      pendingBlueskyUrlRef.current = null;
+      if (pendingBlueskyUrl) {
+        void Linking.openURL(pendingBlueskyUrl).catch(() => onNotice("Could not open Bluesky."));
+      }
     }
   };
+
+  const canOpenExternal = Boolean(
+    authenticated && user?.ageTier && user.ageTier !== "UNVERIFIED" && user.ageTier !== "UNDER_13"
+  );
+
+  const openBlueskyPost = useCallback((item: BlueskyFeedItem) => {
+    if (!canOpenExternal) {
+      pendingBlueskyUrlRef.current = item.url;
+      setAgeGateVisible(true);
+      return;
+    }
+    void Linking.openURL(item.url).catch(() => onNotice("Could not open Bluesky."));
+  }, [canOpenExternal, onNotice]);
+
+  const reportingBlueskyRef = useRef<string | null>(null);
+
+  const reportBlueskyItem = useCallback(async (item: BlueskyFeedItem) => {
+    if (reportingBlueskyRef.current) return;
+    reportingBlueskyRef.current = item.id;
+    setReportingBlueskyId(item.id);
+    setBlueskyItems((current) => current.filter((entry) => entry.id !== item.id));
+    await rememberReportedBlueskyId(item.id);
+    try {
+      await reportBlueskyPost({ id: item.id, url: item.url, reason: "BLUESKY_REPORT" });
+      onNotice("Reported. This Bluesky post is hidden from your feed.");
+    } catch (cause) {
+      onNotice(cause instanceof Error ? `Hidden locally. ${cause.message}` : "Hidden locally. Moderation will retry next time.");
+    } finally {
+      reportingBlueskyRef.current = null;
+      setReportingBlueskyId(null);
+    }
+  }, [onNotice]);
 
   const reportPeerTubeItem = async (item: ReelItem) => {
     if (reportingPeerId) return;
@@ -330,10 +393,32 @@ export function HomeScreen({
       setReportingPeerId(null);
     }
   };
+
+  const renderEntry = useCallback(({ item, index }: ListRenderItemInfo<HomeFeedEntry>) => {
+    if (item.kind === "bluesky") {
+      return (
+        <BlueskyPostCard
+          item={item.post}
+          index={index}
+          fontSize={prefs.fontSize}
+          canOpenExternal={canOpenExternal}
+          reporting={reportingBlueskyId === item.post.id}
+          onOpen={openBlueskyPost}
+          onReport={reportBlueskyItem}
+        />
+      );
+    }
+    return <PostCard post={item.post} index={index} authenticated={authenticated} onComment={onComment} onNotice={onNotice} />;
+  }, [authenticated, onComment, onNotice, prefs.fontSize, canOpenExternal, reportingBlueskyId, openBlueskyPost, reportBlueskyItem]);
+
   const basePosts = useMemo(() => (posts.length ? posts : authenticated ? [] : demoPosts), [posts, authenticated]);
   const displayPosts = useMemo(
     () => (feedFilter === "topics" ? basePosts.filter((post) => /#\w+/.test(post.caption ?? "")) : basePosts),
     [basePosts, feedFilter]
+  );
+  const displayBluesky = useMemo(
+    () => (feedFilter === "topics" ? blueskyItems.filter((item) => /#\w+/.test(item.text)) : blueskyItems),
+    [blueskyItems, feedFilter]
   );
   const normalizedQuery = searchQuery.trim().toLocaleLowerCase();
   const filteredPosts = useMemo(
@@ -345,6 +430,40 @@ export function HomeScreen({
       : displayPosts),
     [displayPosts, normalizedQuery]
   );
+  const filteredBluesky = useMemo(
+    () => (normalizedQuery
+      ? displayBluesky.filter((item) =>
+          [item.text, item.author.displayName, item.author.handle, item.author.username]
+            .some((value) => value?.toLocaleLowerCase().includes(normalizedQuery))
+        )
+      : displayBluesky),
+    [displayBluesky, normalizedQuery]
+  );
+  // Merge safe Bluesky posts into the main Home feed: one after every three
+  // Vyzu posts (or all of them when the Vyzu feed is empty).
+  const feedEntries = useMemo<HomeFeedEntry[]>(() => {
+    const entries: HomeFeedEntry[] = [];
+    let blueskyIndex = 0;
+    const step = filteredPosts.length > 0 ? 3 : 1;
+    for (let postIndex = 0; postIndex < filteredPosts.length; postIndex += 1) {
+      const post = filteredPosts[postIndex];
+      if (!post) continue;
+      entries.push({ kind: "post", key: post.id, post });
+      if ((postIndex + 1) % step === 0 && blueskyIndex < filteredBluesky.length) {
+        const blueskyItem = filteredBluesky[blueskyIndex];
+        if (blueskyItem) {
+          entries.push({ kind: "bluesky", key: blueskyItem.id, post: blueskyItem });
+          blueskyIndex += 1;
+        }
+      }
+    }
+    while (blueskyIndex < filteredBluesky.length) {
+      const blueskyItem = filteredBluesky[blueskyIndex];
+      if (blueskyItem) entries.push({ kind: "bluesky", key: blueskyItem.id, post: blueskyItem });
+      blueskyIndex += 1;
+    }
+    return entries;
+  }, [filteredPosts, filteredBluesky]);
   const headerGap = prefs.density === "compact" ? 11 : prefs.density === "airy" ? 20 : 15;
 
   const listHeader = (
@@ -483,14 +602,14 @@ export function HomeScreen({
   );
 
   const listFooter = (
-    <View style={[styles.headerStack, { gap: headerGap, marginTop: filteredPosts.length ? 0 : 11 }]}>
-      {normalizedQuery && !filteredPosts.length ? (
+    <View style={[styles.headerStack, { gap: headerGap, marginTop: feedEntries.length ? 0 : 11 }]}>
+      {normalizedQuery && !feedEntries.length ? (
         <View style={styles.emptyFeed}><Ionicons name="search-outline" size={25} color={colors.violetLight} /><Text style={styles.emptyFeedTitle}>No matches yet</Text><Text style={styles.emptyFeedCopy}>Try another post caption or creator name.</Text></View>
       ) : null}
-      {feedFilter === "topics" && basePosts.length > 0 && !displayPosts.length && !normalizedQuery ? (
+      {feedFilter === "topics" && (basePosts.length > 0 || blueskyItems.length > 0) && !displayPosts.length && !displayBluesky.length && !normalizedQuery ? (
         <View style={styles.emptyFeed}><Ionicons name="pricetags-outline" size={25} color={colors.violetLight} /><Text style={styles.emptyFeedTitle}>No topic posts yet</Text><Text style={styles.emptyFeedCopy}>Add a #topic to your next post and it will show up here.</Text></View>
       ) : null}
-      {authenticated && !displayPosts.length && !normalizedQuery && feedFilter !== "topics" ? (
+      {authenticated && !displayPosts.length && !displayBluesky.length && !normalizedQuery && feedFilter !== "topics" ? (
         <View style={styles.emptyFeed}><Ionicons name="leaf-outline" size={25} color={colors.violetLight} /><Text style={styles.emptyFeedTitle}>Room for your next moment</Text><Text style={styles.emptyFeedCopy}>Follow people you love, or share your first post.</Text><Pressable onPress={onCreate} style={styles.emptyFeedAction}><Text style={styles.emptyFeedActionText}>Create a post</Text><Ionicons name="arrow-forward" size={13} color={colors.violetLight} /></Pressable></View>
       ) : null}
       <GlassCard style={styles.memoryCard}>
@@ -507,8 +626,8 @@ export function HomeScreen({
     <>
     <FlatList
       ref={listRef}
-      data={filteredPosts}
-      renderItem={renderPost}
+      data={feedEntries}
+      renderItem={renderEntry}
       keyExtractor={keyExtractor}
       style={[styles.page, webVerticalScrollStyle]}
       contentContainerStyle={[styles.pageContent, { maxWidth, paddingHorizontal: Math.max(10, Math.min(spacing.md, width * 0.05)) }]}

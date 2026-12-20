@@ -360,6 +360,46 @@ export interface PeerTubeFeedResult {
   cached?: boolean;
 }
 
+export interface BlueskyFeedImage {
+  url: string;
+  alt: string;
+}
+
+export interface BlueskyFeedItem {
+  id: string;
+  source: "bluesky";
+  text: string;
+  createdAt: string;
+  /** Direct https://bsky.app/profile/<handle>/post/<rkey> link. */
+  url: string;
+  externalUrl: string;
+  images: BlueskyFeedImage[];
+  thumbnailUrl: string | null;
+  likes: number;
+  replies: number;
+  reposts: number;
+  attribution: string;
+  uri: string;
+  rkey: string;
+  author: {
+    id: string;
+    handle: string;
+    username: string;
+    displayName: string;
+    avatarUrl: string | null;
+    isVerified: boolean;
+  };
+}
+
+export interface BlueskyFeedResult {
+  items: BlueskyFeedItem[];
+  total: number;
+  source: "bluesky";
+  ageTier: AgeTier;
+  reason?: "UNDER_13_RESTRICTED";
+  cached?: boolean;
+}
+
 export interface ReelComment {
   id: string;
   postId: string;
@@ -423,6 +463,18 @@ export async function reportPeerTubeVideo(input: { videoId: string; instance: st
   });
 }
 
+/** Server-filtered public Bluesky source for Home (authenticated; strict global safety cache). */
+export async function fetchBlueskyFeed() {
+  return request<BlueskyFeedResult>("/feed/bluesky");
+}
+
+export async function reportBlueskyPost(input: { id: string; url?: string; reason?: string }) {
+  return request<{ reported: boolean }>("/feed/external/report", {
+    method: "POST",
+    body: JSON.stringify({ source: "BLUESKY", ...input })
+  });
+}
+
 /** Server-computed age tier; extra fields are never sent, only birthYear. */
 export async function verifyAge(birthYear: number) {
   const result = await request<{ ageTier: AgeTier; ageVerifiedAt: string; profile: UserProfile }>("/profile/verify-age", {
@@ -451,6 +503,29 @@ export async function rememberReportedPeerTubeId(id: string): Promise<void> {
     const current = await getReportedPeerTubeIds();
     if (current.includes(id)) return;
     await AsyncStorage.setItem(REPORTED_PEERTUBE_KEY, JSON.stringify([...current.slice(-199), id]));
+  } catch {
+    // Local hiding still applies in memory for this session.
+  }
+}
+
+const REPORTED_BLUESKY_KEY = "vyzu.bluesky.reported.v1";
+
+/** Locally hidden Bluesky post ids (device-only, never sent as a block list). */
+export async function getReportedBlueskyIds(): Promise<string[]> {
+  try {
+    const raw = await AsyncStorage.getItem(REPORTED_BLUESKY_KEY);
+    const parsed = raw ? JSON.parse(raw) as unknown : [];
+    return Array.isArray(parsed) ? parsed.filter((id): id is string => typeof id === "string").slice(-200) : [];
+  } catch {
+    return [];
+  }
+}
+
+export async function rememberReportedBlueskyId(id: string): Promise<void> {
+  try {
+    const current = await getReportedBlueskyIds();
+    if (current.includes(id)) return;
+    await AsyncStorage.setItem(REPORTED_BLUESKY_KEY, JSON.stringify([...current.slice(-199), id]));
   } catch {
     // Local hiding still applies in memory for this session.
   }
