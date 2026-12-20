@@ -30,6 +30,7 @@ import {
   generateRocketChatPersonalToken,
   getApiOrigin,
   getStoredAccessToken,
+  isOfflineError,
   searchMentionCandidates,
   sendMessage,
   syncInboxIntegrations,
@@ -46,6 +47,7 @@ import {
   verifyInboxIntegrations
 } from "../services/api";
 import { decryptDirectMessage, e2eeSupported, encryptDirectMessage, isE2eePayload, ensureE2eeIdentity } from "../services/e2ee";
+import { appendMirroredMessage, mirrorDraft, mirrorMyNote, readActiveVault, subscribeVault } from "../services/local-vault";
 import { summarizeWithLocalModel } from "../services/local-ai";
 import { usePreferences } from "../services/preferences";
 import { isSpeechSupported, SPEECH_LANGS, startDictation } from "../services/speech";
@@ -244,6 +246,13 @@ export function InboxProfileScreen({
       const { items } = await fetchConversations();
       setConversations(items);
     } catch (error) {
+      if (isOfflineError(error)) {
+        const cached = await readActiveVault().catch(() => null);
+        if (cached?.conversations.length) {
+          setConversations(cached.conversations);
+          return;
+        }
+      }
       onNotice(error instanceof Error ? error.message : "Could not load messages.");
     }
   }, [onNotice]);
@@ -281,10 +290,51 @@ export function InboxProfileScreen({
     setLoading(true);
     fetchConversations()
       .then(({ items }) => { if (active) setConversations(items); })
-      .catch((error: unknown) => { if (active) onNotice(error instanceof Error ? error.message : "Could not load messages."); })
+      .catch(async (error: unknown) => {
+        if (!active) return;
+        if (isOfflineError(error)) {
+          const cached = await readActiveVault().catch(() => null);
+          if (active && cached) {
+            setConversations(cached.conversations);
+            setNotes(cached.notes);
+            if (cached.myNote) setMyNote(cached.myNote);
+            return;
+          }
+        }
+        if (active) onNotice(error instanceof Error ? error.message : "Could not load messages.");
+      })
       .finally(() => { if (active) setLoading(false); });
     return () => { active = false; };
   }, [authenticated, onNotice]);
+
+  // Hydrate recent chats/notes/drafts immediately from the encrypted local vault.
+  useEffect(() => {
+    if (!authenticated) return;
+    let active = true;
+    void readActiveVault()
+      .then((snapshot) => {
+        if (!active || !snapshot) return;
+        setConversations((current) => (current.length ? current : snapshot.conversations));
+        setNotes((current) => (current.length ? current : snapshot.notes));
+        if (snapshot.myNote) setMyNote((current) => current ?? snapshot.myNote);
+      })
+      .catch(() => undefined);
+    return () => { active = false; };
+  }, [authenticated]);
+
+  // Applying a `.vyzu` backup refreshes the inbox from the restored local vault.
+  useEffect(() => {
+    if (!authenticated) return;
+    return subscribeVault((event) => {
+      if (event.type !== "restored") return;
+      const snapshot = event.snapshot;
+      setConversations(snapshot.conversations);
+      setNotes(snapshot.notes);
+      setMyNote(snapshot.myNote);
+      const activeId = activeConversationIdRef.current;
+      if (activeId) setMessages(snapshot.messages[activeId] ?? []);
+    });
+  }, [authenticated]);
 
   useEffect(() => {
     if (!authenticated) {
@@ -306,6 +356,7 @@ export function InboxProfileScreen({
   const appendMessage = useCallback((message: InboxMessage) => {
     const conversationId = message.conversationId;
     if (!conversationId) return;
+    void appendMirroredMessage(message).catch(() => undefined);
     const isActive = activeConversationIdRef.current === conversationId;
     if (isActive) {
       setMessages((items) => items.some((item) => item.id === message.id) ? items : [...items, message]);
@@ -413,9 +464,27 @@ export function InboxProfileScreen({
     if (!authenticated || !activeConversationId) return;
     let active = true;
     setMessages([]);
+    // Show locally mirrored messages/draft instantly; live fetch replaces them when possible.
+    void readActiveVault()
+      .then((cached) => {
+        if (!active || !cached) return;
+        const mirrored = cached.messages[activeConversationId];
+        if (mirrored?.length) setMessages(mirrored);
+        else {
+          const preview = conversationsRef.current.find((item) => item.id === activeConversationId)?.messages;
+          if (preview?.length) setMessages(preview);
+        }
+        const draft = cached.drafts[activeConversationId];
+        if (draft !== undefined) setDraftMessage(draft);
+      })
+      .catch(() => undefined);
     fetchMessages(activeConversationId)
       .then(({ items }) => { if (active) setMessages(items); })
-      .catch((error: unknown) => { if (active) onNotice(error instanceof Error ? error.message : "Could not load conversation."); });
+      .catch((error: unknown) => {
+        if (active && !isOfflineError(error)) {
+          onNotice(error instanceof Error ? error.message : "Could not load conversation.");
+        }
+      });
     const otherMember = conversationsRef.current.find((item) => item.id === activeConversationId)?.members.find((member) => member.userId !== user?.id);
     setPeerReadAt(otherMember?.lastReadAt ?? null);
     setTyping(false);
@@ -585,6 +654,7 @@ export function InboxProfileScreen({
       return;
     }
     setDraftMessage("");
+    if (conversationId) void mirrorDraft(conversationId, "").catch(() => undefined);
     setSending(true);
     if (typingTimerRef.current) clearTimeout(typingTimerRef.current);
     localTypingConversationRef.current = null;
@@ -666,6 +736,7 @@ export function InboxProfileScreen({
   const changeDraft = (text: string) => {
     setDraftMessage(text);
     const conversationId = activeConversation?.id;
+    if (conversationId) void mirrorDraft(conversationId, text).catch(() => undefined);
     const socket = socketRef.current;
     if (!conversationId || !socket?.connected) return;
     if (typingTimerRef.current) clearTimeout(typingTimerRef.current);
@@ -734,6 +805,7 @@ export function InboxProfileScreen({
     try {
       await createNote(noteDraft.trim());
       setMyNote(noteDraft.trim());
+      void mirrorMyNote(noteDraft.trim()).catch(() => undefined);
       onNotice("Your note is up for 24 hours ✨");
       setNoteDraft("");
     } catch (error) {

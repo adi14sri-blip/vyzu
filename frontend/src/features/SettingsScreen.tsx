@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import {
   Modal,
   Platform,
@@ -15,6 +15,15 @@ import { Ionicons } from "@expo/vector-icons";
 import { AppButton, GlassSurface } from "../components/Primitives";
 import { SPEECH_LANGS } from "../services/speech";
 import { usePreferences, type Density, type HiddenTab, type SendMode } from "../services/preferences";
+import {
+  applyRestoredVault,
+  exportVyzuBackup,
+  parseVyzuBackup,
+  readActiveVault,
+  subscribeVault,
+  vyzuBackupFilename,
+  VYZU_BACKUP_MIME
+} from "../services/local-vault";
 import { colors, radius, spacing, themeMeta } from "../theme/tokens";
 import type { UserProfile } from "../services/api";
 
@@ -112,6 +121,147 @@ export function SettingsScreen({
   const { height, width } = useWindowDimensions();
   const [modelDraft, setModelDraft] = useState(prefs.localModelUrl);
   const [identityNote, setIdentityNote] = useState("");
+  const [vaultUpdatedAt, setVaultUpdatedAt] = useState<string | null>(null);
+  const [backupPass, setBackupPass] = useState("");
+  const [backupConfirm, setBackupConfirm] = useState("");
+  const [restorePass, setRestorePass] = useState("");
+  const [backupBusy, setBackupBusy] = useState<"export" | "restore" | null>(null);
+  const [backupStatus, setBackupStatus] = useState<{ tone: "ok" | "error"; message: string } | null>(null);
+
+  useEffect(() => {
+    if (!visible) return;
+    let active = true;
+    void readActiveVault()
+      .then((snapshot) => {
+        if (active) setVaultUpdatedAt(snapshot?.updatedAt ?? null);
+      })
+      .catch(() => undefined);
+    const unsubscribe = subscribeVault((event) => {
+      if (active) setVaultUpdatedAt(event.snapshot.updatedAt);
+    });
+    return () => {
+      active = false;
+      unsubscribe();
+    };
+  }, [visible]);
+
+  // Never keep passphrases around after the sheet closes.
+  useEffect(() => {
+    if (visible) return;
+    setBackupPass("");
+    setBackupConfirm("");
+    setRestorePass("");
+    setBackupBusy(null);
+    setBackupStatus(null);
+  }, [visible]);
+
+  const exportBackup = async () => {
+    if (backupBusy) return;
+    setBackupStatus(null);
+    if (backupPass.length < 8) {
+      setBackupStatus({ tone: "error", message: "Use a passphrase of at least 8 characters." });
+      return;
+    }
+    if (backupPass !== backupConfirm) {
+      setBackupStatus({ tone: "error", message: "Passphrases do not match." });
+      return;
+    }
+    setBackupBusy("export");
+    try {
+      const backupText = await exportVyzuBackup(backupPass);
+      const filename = vyzuBackupFilename();
+      if (Platform.OS === "web" && typeof document !== "undefined") {
+        const blob = new Blob([backupText], { type: VYZU_BACKUP_MIME });
+        const url = URL.createObjectURL(blob);
+        const anchor = document.createElement("a");
+        anchor.href = url;
+        anchor.download = filename;
+        anchor.rel = "noopener";
+        document.body.appendChild(anchor);
+        anchor.click();
+        anchor.remove();
+        setTimeout(() => URL.revokeObjectURL(url), 1000);
+        setBackupStatus({ tone: "ok", message: `Encrypted backup downloaded (${filename}). Keep this passphrase safe — it cannot be recovered.` });
+      } else {
+        setBackupStatus({ tone: "error", message: "Backup download is available on Vyzu Web. Your encrypted local vault is still active on this device." });
+      }
+      setBackupPass("");
+      setBackupConfirm("");
+      onNotice("Encrypted backup ready.");
+    } catch (error) {
+      setBackupStatus({ tone: "error", message: error instanceof Error ? error.message : "Could not export backup." });
+    } finally {
+      setBackupBusy(null);
+    }
+  };
+
+  const pickBackupFile = () =>
+    new Promise<{ name: string; text: string } | null>((resolve) => {
+      if (typeof document === "undefined") {
+        resolve(null);
+        return;
+      }
+      const input = document.createElement("input");
+      input.type = "file";
+      input.accept = ".vyzu,application/json,text/plain";
+      input.style.display = "none";
+      let settled = false;
+      const finish = (value: { name: string; text: string } | null) => {
+        if (settled) return;
+        settled = true;
+        input.remove();
+        resolve(value);
+      };
+      input.onchange = () => {
+        const chosen = input.files?.[0];
+        if (!chosen) {
+          finish(null);
+          return;
+        }
+        void chosen.text()
+          .then((text) => finish({ name: chosen.name, text }))
+          .catch(() => finish(null));
+      };
+      document.body.appendChild(input);
+      input.click();
+    });
+
+  const restoreBackup = async () => {
+    if (backupBusy) return;
+    setBackupStatus(null);
+    if (!restorePass) {
+      setBackupStatus({ tone: "error", message: "Enter the backup passphrase first." });
+      return;
+    }
+    if (Platform.OS !== "web") {
+      setBackupStatus({ tone: "error", message: "Backup file restore is available on Vyzu Web. Your encrypted local vault is still active on this device." });
+      return;
+    }
+    const file = await pickBackupFile();
+    if (!file) return;
+    setBackupBusy("restore");
+    try {
+      const snapshot = await parseVyzuBackup(file.text, restorePass);
+      // The server-validated account is authoritative; a backup can never claim another account.
+      const backupOwnerId = snapshot.ownerId ?? snapshot.profile?.id ?? null;
+      if (user && backupOwnerId && backupOwnerId !== user.id) {
+        throw new Error("This backup belongs to a different Vyzu account. Sign in to that account first.");
+      }
+      await applyRestoredVault(snapshot);
+      setRestorePass("");
+      const chats = snapshot.conversations.length;
+      const notesCount = snapshot.notes.length;
+      setBackupStatus({
+        tone: "ok",
+        message: `Restored ${file.name}: ${chats} chat${chats === 1 ? "" : "s"}, ${notesCount} note${notesCount === 1 ? "" : "s"} and encrypted settings.`
+      });
+      onNotice("Backup restored to your local vault.");
+    } catch (error) {
+      setBackupStatus({ tone: "error", message: error instanceof Error ? error.message : "Could not restore backup." });
+    } finally {
+      setBackupBusy(null);
+    }
+  };
 
   const saveModelUrl = () => {
     update({ localModelUrl: modelDraft.trim() });
@@ -237,6 +387,108 @@ export function SettingsScreen({
                 </View>
               </View>
               <Text style={styles.footnote}>Guests still get the server-enforced preview of 20 Reels before signing in.</Text>
+            </View>
+
+            <Text style={styles.sectionLabel}>LOCAL VAULT & BACKUP</Text>
+            <View style={styles.card}>
+              <View style={styles.vaultHead}>
+                <View style={styles.vaultIcon}>
+                  <Ionicons name="shield-checkmark-outline" size={17} color={colors.cyan} />
+                </View>
+                <View style={{ flex: 1, minWidth: 0 }}>
+                  <Text style={styles.rowTitle}>Encrypted local vault</Text>
+                  <Text style={styles.rowHint}>Messages, drafts, Saved Vault notes, preferences and your @username profile snapshot are encrypted with AES-GCM-256 before local writes, so cached data is unreadable raw text. Authentication stays server-validated.</Text>
+                  <Text style={styles.vaultStatusText}>{vaultUpdatedAt ? `Active · last mirrored ${new Date(vaultUpdatedAt).toLocaleString()}` : "Active · waiting for your first sync"}</Text>
+                </View>
+              </View>
+
+              <View style={styles.divider}>
+                <Text style={styles.rowTitle}>Export Encrypted Backup (.vyzu)</Text>
+                <Text style={styles.rowHint}>Choose a passphrase. Vyzu derives a key with PBKDF2, encrypts your local vault with AES-GCM and downloads one unreadable .vyzu file — zero server storage.</Text>
+                <View style={styles.backupInputRow}>
+                  <TextInput
+                    value={backupPass}
+                    onChangeText={setBackupPass}
+                    placeholder="Passphrase (min 8 characters)"
+                    placeholderTextColor={colors.textQuiet}
+                    secureTextEntry
+                    autoCapitalize="none"
+                    autoCorrect={false}
+                    style={styles.backupInput}
+                    accessibilityLabel="Backup passphrase"
+                  />
+                  <TextInput
+                    value={backupConfirm}
+                    onChangeText={setBackupConfirm}
+                    placeholder="Confirm passphrase"
+                    placeholderTextColor={colors.textQuiet}
+                    secureTextEntry
+                    autoCapitalize="none"
+                    autoCorrect={false}
+                    style={styles.backupInput}
+                    accessibilityLabel="Confirm backup passphrase"
+                  />
+                </View>
+                <Pressable
+                  onPress={() => void exportBackup()}
+                  disabled={backupBusy !== null}
+                  accessibilityRole="button"
+                  accessibilityLabel="Export encrypted backup"
+                  style={[styles.backupButton, backupBusy !== null && styles.backupButtonDisabled]}
+                >
+                  <Ionicons name="download-outline" size={14} color="#FFFFFF" />
+                  <Text style={styles.backupButtonText}>{backupBusy === "export" ? "Encrypting…" : "Export Encrypted Backup (.vyzu)"}</Text>
+                </Pressable>
+              </View>
+
+              <View style={styles.divider}>
+                <Text style={styles.rowTitle}>Restore from Backup (.vyzu)</Text>
+                <Text style={styles.rowHint}>Works on a new phone or after a fresh database. Pick your .vyzu file, enter its passphrase, and restore chats, notes and settings into the encrypted local vault.</Text>
+                <View style={styles.backupInputRow}>
+                  <TextInput
+                    value={restorePass}
+                    onChangeText={setRestorePass}
+                    placeholder="Backup passphrase"
+                    placeholderTextColor={colors.textQuiet}
+                    secureTextEntry
+                    autoCapitalize="none"
+                    autoCorrect={false}
+                    style={styles.backupInput}
+                    accessibilityLabel="Restore passphrase"
+                  />
+                </View>
+                <Pressable
+                  onPress={() => void restoreBackup()}
+                  disabled={backupBusy !== null}
+                  accessibilityRole="button"
+                  accessibilityLabel="Restore from backup"
+                  style={[styles.backupButton, styles.restoreButton, backupBusy !== null && styles.backupButtonDisabled]}
+                >
+                  <Ionicons name="cloud-upload-outline" size={14} color={colors.text} />
+                  <Text style={[styles.backupButtonText, { color: colors.text }]}>{backupBusy === "restore" ? "Decrypting…" : "Restore from Backup (.vyzu)"}</Text>
+                </Pressable>
+              </View>
+
+              {backupStatus ? (
+                <View
+                  style={[
+                    styles.backupStatus,
+                    {
+                      borderColor: backupStatus.tone === "ok" ? "rgba(52,211,153,0.35)" : "rgba(251,113,133,0.35)",
+                      backgroundColor: backupStatus.tone === "ok" ? "rgba(52,211,153,0.08)" : "rgba(251,113,133,0.08)"
+                    }
+                  ]}
+                >
+                  <Ionicons
+                    name={backupStatus.tone === "ok" ? "checkmark-circle-outline" : "alert-circle-outline"}
+                    size={14}
+                    color={backupStatus.tone === "ok" ? colors.green : colors.rose}
+                    style={{ marginTop: 1 }}
+                  />
+                  <Text style={[styles.backupStatusText, { color: backupStatus.tone === "ok" ? colors.green : colors.rose }]}>{backupStatus.message}</Text>
+                </View>
+              ) : null}
+              <Text style={styles.footnote}>Never share your passphrase. Backup files are unreadable without it, and restoring never bypasses server sign-in.</Text>
             </View>
 
             <Text style={styles.sectionLabel}>PRIVACY & E2EE</Text>
@@ -383,5 +635,16 @@ const styles = StyleSheet.create({
   resetText: { color: colors.textMuted, fontSize: 10, fontWeight: "700" },
   stepper: { flexDirection: "row", alignItems: "center", gap: 6 },
   stepperButton: { width: 28, height: 28, borderRadius: 9, alignItems: "center", justifyContent: "center", backgroundColor: colors.surfaceElevated, borderWidth: 1, borderColor: colors.border },
-  stepperValue: { color: colors.text, fontSize: 11, fontWeight: "800", minWidth: 26, textAlign: "center" }
+  stepperValue: { color: colors.text, fontSize: 11, fontWeight: "800", minWidth: 26, textAlign: "center" },
+  vaultHead: { flexDirection: "row", alignItems: "flex-start", gap: 10 },
+  vaultIcon: { width: 32, height: 32, borderRadius: 10, alignItems: "center", justifyContent: "center", backgroundColor: "rgba(6,182,212,0.12)", borderWidth: 1, borderColor: "rgba(6,182,212,0.24)" },
+  vaultStatusText: { color: colors.cyan, fontSize: 9, lineHeight: 13, marginTop: 6, fontWeight: "700" },
+  backupInputRow: { flexDirection: "row", flexWrap: "wrap", gap: 8, marginTop: 8 },
+  backupInput: { flex: 1, minWidth: 140, height: 38, borderRadius: 11, backgroundColor: colors.surfaceElevated, borderWidth: 1, borderColor: colors.border, paddingHorizontal: 10, color: colors.text, fontSize: 10 },
+  backupButton: { flexDirection: "row", alignItems: "center", justifyContent: "center", gap: 7, minHeight: 38, paddingHorizontal: 12, borderRadius: 11, backgroundColor: colors.violet, marginTop: 9, alignSelf: "flex-start" },
+  restoreButton: { backgroundColor: colors.surfaceElevated, borderWidth: 1, borderColor: colors.borderStrong },
+  backupButtonDisabled: { opacity: 0.55 },
+  backupButtonText: { color: "#FFFFFF", fontSize: 10, fontWeight: "800" },
+  backupStatus: { flexDirection: "row", alignItems: "flex-start", gap: 7, borderRadius: 11, borderWidth: 1, padding: 9, marginTop: 10 },
+  backupStatusText: { flex: 1, fontSize: 9.5, lineHeight: 14, fontWeight: "600" }
 });

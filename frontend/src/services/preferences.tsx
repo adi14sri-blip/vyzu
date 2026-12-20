@@ -1,6 +1,8 @@
 import AsyncStorage from "@react-native-async-storage/async-storage";
 import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { applyThemeToWeb, palettes, type ThemeName } from "../theme/tokens";
+import "./vault-native";
+import { readPreferences, subscribeVault, vaultCryptoAvailable, writePreferences } from "./local-vault";
 
 export type Density = "compact" | "cozy" | "airy";
 export type SendMode = "send" | "silent" | "schedule";
@@ -94,7 +96,15 @@ export function PreferencesProvider({ children }: { children: ReactNode }) {
   const persist = useCallback((next: Preferences) => {
     if (writeTimer.current) clearTimeout(writeTimer.current);
     writeTimer.current = setTimeout(() => {
-      void AsyncStorage.setItem(STORAGE_KEY, JSON.stringify(next)).catch(() => undefined);
+      // Sensitive cached preferences are encrypted (AES-GCM) before local writes.
+      void writePreferences(next)
+        .then(() => AsyncStorage.removeItem(STORAGE_KEY).catch(() => undefined))
+        .catch(() => {
+          // Only fall back to plaintext when encrypted local storage is unsupported.
+          if (!vaultCryptoAvailable()) {
+            void AsyncStorage.setItem(STORAGE_KEY, JSON.stringify(next)).catch(() => undefined);
+          }
+        });
     }, 180);
   }, []);
 
@@ -143,9 +153,27 @@ export function PreferencesProvider({ children }: { children: ReactNode }) {
     let active = true;
     void (async () => {
       try {
-        const stored = await AsyncStorage.getItem(STORAGE_KEY);
-        if (active && stored) {
-          const next = sanitize(JSON.parse(stored));
+        let next: Preferences | null = null;
+        if (vaultCryptoAvailable()) {
+          const encrypted = await readPreferences();
+          if (encrypted) next = sanitize(encrypted);
+        }
+        if (!next) {
+          const stored = await AsyncStorage.getItem(STORAGE_KEY);
+          if (stored) {
+            next = sanitize(JSON.parse(stored));
+            // Migrate legacy plaintext preferences into the encrypted vault.
+            if (vaultCryptoAvailable()) {
+              try {
+                await writePreferences(next);
+                await AsyncStorage.removeItem(STORAGE_KEY);
+              } catch {
+                // Keep plaintext if migration fails; the app still works.
+              }
+            }
+          }
+        }
+        if (active && next) {
           prefsRef.current = next;
           setPrefs(next);
         }
@@ -157,6 +185,13 @@ export function PreferencesProvider({ children }: { children: ReactNode }) {
     })();
     return () => { active = false; };
   }, []);
+
+  useEffect(() => subscribeVault((event) => {
+    if (event.type !== "restored" || event.snapshot.preferences === null || event.snapshot.preferences === undefined) return;
+    const next = sanitize(event.snapshot.preferences);
+    prefsRef.current = next;
+    setPrefs(next);
+  }), []);
 
   useEffect(() => {
     applyThemeToWeb(prefs.theme);

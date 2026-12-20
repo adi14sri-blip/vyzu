@@ -75,12 +75,13 @@ For a physical device, set `EXPO_PUBLIC_API_URL` in `frontend/.env` to your comp
 | `npm run dev` | Start the backend API in watch mode |
 | `npm run build` / `npm start` | Compile and run the backend |
 | `npm run typecheck` | Type-check the backend |
-| `npm test` | Run backend unit tests |
+| `npm test` | Run backend + local vault unit tests |
 | `npm run worker:media` | Run the media processing worker |
 | `npm run db:validate` / `db:generate` / `db:migrate` / `db:deploy` / `db:seed` | Prisma database tasks |
 | `npm run inbox:verify` | Verify Rocket.Chat and Signal Inbox connections |
 | `npm run frontend:web` / `frontend:start` / `frontend:ios` / `frontend:android` | Run the Expo client |
 | `npm run frontend:typecheck` | Type-check the frontend |
+| `npm run frontend:test` | Run frontend local vault/backup unit tests |
 | `npm run frontend:export:web` | Build the static web export |
 
 ## Features
@@ -88,6 +89,7 @@ For a physical device, set `EXPO_PUBLIC_API_URL` in `frontend/.env` to your comp
 - **Inbox integrations** — Rocket.Chat and Signal (via `signal-cli-rest-api`) sync into the Inbox simultaneously, with connection status, verification, manual sync, and Rocket.Chat personal-access-token generation from the app. See [`docs/INBOX_SETUP.md`](./docs/INBOX_SETUP.md).
 - **Guest Reels preview** — people can watch Reels without an account, capped at **20 distinct reels** per guest (enforced server-side in Redis, 30-day TTL). Rewatching does not consume quota; the 21st distinct reel requires sign-in.
 - **Social core** — Firebase email/password sign-in with Vyzu API sessions, feed, posts, reactions, comments, stories, live rooms with realtime chat, Hub (groups, listings, events), and profile.
+- **Local-first encrypted vault & backups** — Web caches messages, drafts, Saved Vault notes, preferences, and the `@username` profile snapshot in an IndexedDB local vault encrypted with AES-GCM-256; Native wires the same adapter to `expo-secure-store` (and swaps cleanly to `expo-file-system` `documentDirectory`). If the free-tier API is waking or unreachable, cached data loads with an “Offline / Waking server…” badge. Settings → Comfort & Privacy Lab exports a passphrase-protected `.vyzu` backup (PBKDF2-SHA256 → AES-GCM) and restores it on a fresh device/database. Sign-in and identity remain server-validated; backups never grant account access and passphrases/decrypted content are never logged.
 
 ## Deploying to Render
 

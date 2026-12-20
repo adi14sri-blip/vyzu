@@ -1,6 +1,14 @@
 import AsyncStorage from "@react-native-async-storage/async-storage";
 import * as SecureStore from "expo-secure-store";
 import { Platform } from "react-native";
+import "./vault-native";
+import {
+  appendMirroredMessage,
+  mirrorConversations,
+  mirrorMessages,
+  mirrorNotes,
+  mirrorProfile
+} from "./local-vault";
 
 const RAW_API_URL = (process.env.EXPO_PUBLIC_API_URL ?? "http://localhost:4100/v1").replace(/\/+$/, "");
 // Accept both "https://host" and "https://host/v1" so deployments only need the origin.
@@ -268,6 +276,20 @@ export function getApiUrl() {
   return API_URL;
 }
 
+/** True for timeouts / unreachable network failures (not HTTP errors from a live server). */
+export function isOfflineError(error: unknown): boolean {
+  if (!(error instanceof Error) || error instanceof ApiError) return false;
+  return error.message === REQUEST_TIMEOUT_MESSAGE || error.message.startsWith("Can’t reach the Vyzu API");
+}
+
+async function safelyMirror(operation: () => Promise<void>): Promise<void> {
+  try {
+    await operation();
+  } catch {
+    // The encrypted local vault is best-effort and never blocks live API calls.
+  }
+}
+
 export function getApiOrigin() {
   return API_URL.replace(/\/v1\/?$/, "");
 }
@@ -485,17 +507,21 @@ async function request<T>(path: string, init: RequestInit = {}, allowRefresh = t
 }
 
 export async function signIn(email: string, password: string) {
-  return request<AuthResult>("/auth/signin", {
+  const result = await request<AuthResult>("/auth/signin", {
     method: "POST",
     body: JSON.stringify({ email, password })
   }, false);
+  await safelyMirror(() => mirrorProfile(result.user));
+  return result;
 }
 
 export async function signUp(input: { username: string; displayName: string; email: string; password: string }) {
-  return request<AuthResult>("/auth/signup", {
+  const result = await request<AuthResult>("/auth/signup", {
     method: "POST",
     body: JSON.stringify(input)
   }, false);
+  await safelyMirror(() => mirrorProfile(result.user));
+  return result;
 }
 
 export async function fetchFeed() {
@@ -503,7 +529,9 @@ export async function fetchFeed() {
 }
 
 export async function fetchMe() {
-  return request<{ user: UserProfile }>("/auth/me");
+  const result = await request<{ user: UserProfile }>("/auth/me");
+  await safelyMirror(() => mirrorProfile(result.user));
+  return result;
 }
 
 export interface MentionCandidate {
@@ -536,7 +564,9 @@ export async function createComment(postId: string, body: string) {
 }
 
 export async function fetchConversations() {
-  return request<{ items: ConversationSummary[] }>("/inbox/conversations");
+  const result = await request<{ items: ConversationSummary[] }>("/inbox/conversations");
+  await safelyMirror(() => mirrorConversations(result.items));
+  return result;
 }
 
 export async function createConversation(input: {
@@ -551,9 +581,11 @@ export async function createConversation(input: {
 }
 
 export async function fetchMessages(conversationId: string) {
-  return request<{ items: InboxMessage[] }>(
+  const result = await request<{ items: InboxMessage[] }>(
     `/inbox/conversations/${encodeURIComponent(conversationId)}/messages`
   );
+  await safelyMirror(() => mirrorMessages(conversationId, result.items));
+  return result;
 }
 
 export async function sendMessage(
@@ -561,7 +593,7 @@ export async function sendMessage(
   body: string,
   options: { topic?: string | null; silent?: boolean } = {}
 ) {
-  return request<{ message: InboxMessage }>(
+  const result = await request<{ message: InboxMessage }>(
     `/inbox/conversations/${encodeURIComponent(conversationId)}/messages`,
     {
       method: "POST",
@@ -572,6 +604,8 @@ export async function sendMessage(
       })
     }
   );
+  await safelyMirror(() => appendMirroredMessage(result.message));
+  return result;
 }
 
 export async function acceptConversationRequest(conversationId: string) {
@@ -626,7 +660,9 @@ export async function applyRocketChatToken(authToken: string, userId: string, pe
 }
 
 export async function fetchNotes() {
-  return request<{ items: InboxNote[] }>("/inbox/notes");
+  const result = await request<{ items: InboxNote[] }>("/inbox/notes");
+  await safelyMirror(() => mirrorNotes(result.items));
+  return result;
 }
 
 export async function fetchLiveRooms() {

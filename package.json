@@ -13,7 +13,7 @@
     "build": "npm run build -w @vyzu/backend",
     "start": "npm run start -w @vyzu/backend",
     "typecheck": "npm run typecheck -w @vyzu/backend",
-    "test": "tsx --test backend/test/*.test.ts",
+    "test": "tsx --test backend/test/*.test.ts frontend/test/*.test.ts",
     "worker:media": "npm run worker:media -w @vyzu/backend",
     "inbox:verify": "npm run inbox:verify -w @vyzu/backend",
     "discord:register": "npm run discord:register -w @vyzu/backend",
@@ -25,6 +25,7 @@
     "frontend:start": "npm run start -w @vyzu/frontend",
     "frontend:web": "npm run web -w @vyzu/frontend",
     "frontend:typecheck": "npm run typecheck -w @vyzu/frontend",
+    "frontend:test": "tsx --test frontend/test/*.test.ts",
     "frontend:export:web": "npm run export:web -w @vyzu/frontend",
     "frontend:android": "npm run android -w @vyzu/frontend",
     "frontend:ios": "npm run ios -w @vyzu/frontend"

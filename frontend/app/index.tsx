@@ -29,10 +29,11 @@ import { SettingsScreen } from "../src/features/SettingsScreen";
 import { usePreferences } from "../src/services/preferences";
 import { firebaseAuth, reload as reloadFirebaseUser, signOut as signOutFirebaseUser } from "../src/services/firebase-auth";
 import {
+  ApiError,
   clearTokens,
   fetchFeed,
   fetchMe,
-  getStoredAccessToken,
+  isOfflineError,
   restoreTokens,
   storeTokens,
   createComment,
@@ -40,6 +41,7 @@ import {
   type FeedPost,
   type UserProfile
 } from "../src/services/api";
+import { bindVaultFirebaseUid, readActiveVault } from "../src/services/local-vault";
 import { colors, radius, spacing } from "../src/theme/tokens";
 
 type Tab = "Home" | "Reels" | "Create" | "Hub" | "Inbox";
@@ -68,6 +70,7 @@ export default function AppIndex() {
   const [celebrating, setCelebrating] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [slowApi, setSlowApi] = useState(false);
+  const [offline, setOffline] = useState(false);
   const { prefs } = usePreferences();
   const { width, height } = useWindowDimensions();
   const insets = useSafeAreaInsets();
@@ -94,10 +97,19 @@ export default function AppIndex() {
     const timer = setTimeout(() => {
       if (active) setPhase("auth");
     }, 1900);
+    const finishWithSession = (currentUser: UserProfile, nextOffline: boolean) => {
+      clearTimeout(timer);
+      setUser(currentUser);
+      setAuthenticated(true);
+      setOffline(nextOffline);
+      setTab(nextOffline ? "Inbox" : "Home");
+      setPhase("app");
+    };
     void (async () => {
+      let firebaseUid: string | null = null;
+      let firebaseVerified = false;
       try {
         await restoreTokens();
-        if (!getStoredAccessToken()) return;
         await firebaseAuth.authStateReady();
         const firebaseUser = firebaseAuth.currentUser;
         if (!firebaseUser) {
@@ -110,14 +122,61 @@ export default function AppIndex() {
           await signOutFirebaseUser(firebaseAuth);
           return;
         }
-        const { user: currentUser } = await fetchMe();
+        firebaseUid = firebaseUser.uid;
+        firebaseVerified = true;
+
+        // Show the encrypted local vault immediately while a sleeping free-tier
+        // server wakes; online identity still comes from the server-validated API.
+        const cached = await readActiveVault().catch(() => null);
+        const canUseCache = Boolean(cached?.profile && cached.firebaseUid && cached.firebaseUid === firebaseUid);
+        const mePromise = fetchMe();
+        if (canUseCache && cached?.profile) {
+          const outcome = await Promise.race([
+            mePromise.then((value) => ({ kind: "online" as const, value })),
+            new Promise<{ kind: "cache" }>((resolve) => setTimeout(() => resolve({ kind: "cache" }), 2500))
+          ]).catch((error: unknown) => ({ kind: "error" as const, error }));
+          if (!active) return;
+          if (outcome.kind === "online") {
+            finishWithSession(outcome.value.user, false);
+            await bindVaultFirebaseUid(firebaseUid).catch(() => undefined);
+            return;
+          }
+          if (outcome.kind === "error") {
+            if (isOfflineError(outcome.error)) {
+              finishWithSession(cached.profile, true);
+              return;
+            }
+            throw outcome.error;
+          }
+          finishWithSession(cached.profile, true);
+          void mePromise
+            .then(async ({ user: freshUser }) => {
+              if (!active) return;
+              setUser(freshUser);
+              setOffline(false);
+              await bindVaultFirebaseUid(firebaseUid).catch(() => undefined);
+            })
+            .catch(async (error: unknown) => {
+              if (error instanceof ApiError && (error.status === 401 || error.status === 403)) {
+                await clearTokens();
+              }
+            });
+          return;
+        }
+
+        const { user: currentUser } = await mePromise;
         if (!active) return;
-        clearTimeout(timer);
-        setUser(currentUser);
-        setAuthenticated(true);
-        setTab("Home");
-        setPhase("app");
-      } catch {
+        finishWithSession(currentUser, false);
+        await bindVaultFirebaseUid(firebaseUid).catch(() => undefined);
+      } catch (error) {
+        if (!active) return;
+        if (firebaseVerified && isOfflineError(error)) {
+          const cached = await readActiveVault().catch(() => null);
+          if (cached?.profile && cached.firebaseUid && cached.firebaseUid === firebaseUid) {
+            finishWithSession(cached.profile, true);
+            return;
+          }
+        }
         await clearTokens();
       }
     })();
@@ -137,8 +196,17 @@ export default function AppIndex() {
     if (!authenticated) return;
     setFeedLoading(true);
     void fetchFeed()
-      .then(({ items }) => setPosts(items))
-      .catch((error: unknown) => notify(error instanceof Error ? error.message : "Could not load your feed."))
+      .then(({ items }) => {
+        setPosts(items);
+        setOffline(false);
+      })
+      .catch((error: unknown) => {
+        if (isOfflineError(error)) {
+          setOffline(true);
+          return;
+        }
+        notify(error instanceof Error ? error.message : "Could not load your feed.");
+      })
       .finally(() => setFeedLoading(false));
   }, [authenticated, notify]);
 
@@ -148,8 +216,10 @@ export default function AppIndex() {
 
   const handleAuthenticated = async (result: { user: UserProfile; accessToken: string; refreshToken: string }) => {
     await storeTokens(result);
+    await bindVaultFirebaseUid(firebaseAuth.currentUser?.uid ?? null).catch(() => undefined);
     setUser(result.user);
     setAuthenticated(true);
+    setOffline(false);
     setTab("Home");
     setCelebrating(true);
     setTimeout(() => {
@@ -163,6 +233,7 @@ export default function AppIndex() {
     await clearTokens();
     setAuthenticated(false);
     setUser(null);
+    setOffline(false);
     setPosts([]);
     setTab("Home");
     setPhase("auth");
@@ -195,7 +266,7 @@ export default function AppIndex() {
       <>
         <AuthScreen onPreview={() => { setAuthenticated(false); setUser(null); setPhase("app"); }} onAuthenticated={handleAuthenticated} />
         {celebrating ? <Celebration /> : null}
-        <SlowServerNotice visible={slowApi} />
+        <SlowServerNotice visible={slowApi} offline={false} />
       </>
     );
   }
@@ -232,7 +303,7 @@ export default function AppIndex() {
           {!isDesktop ? <BottomNav tabs={visibleTabs} activeTab={tab} onSelect={selectTab} bottomInset={Math.max(insets.bottom, 4)} /> : null}
         </View>
       </View>
-      <SlowServerNotice visible={slowApi} />
+      <SlowServerNotice visible={slowApi || offline} offline={offline} />
       {notice ? <Animated.View entering={FadeIn.duration(180)} exiting={FadeOut.duration(180)} accessibilityRole="alert" style={[styles.toast, isDesktop && styles.toastDesktop]}><Ionicons name="sparkles" size={15} color={colors.cyan} /><Text style={styles.toastText}>{notice}</Text><Pressable onPress={() => setNotice("")} hitSlop={8}><Ionicons name="close" size={15} color={colors.textMuted} /></Pressable></Animated.View> : null}
       <SettingsScreen visible={settingsOpen} onClose={() => setSettingsOpen(false)} onNotice={notify} user={user} authenticated={authenticated} />
       <CreateSheet visible={createVisible} authenticated={authenticated} initialMode={createMode} reelCount={reelCount} onClose={() => setCreateVisible(false)} onNotice={notify} onPublished={(post) => { setPosts((current) => [post, ...current]); if (post.kind === "VIDEO") { setReelCount((count) => count + 1); setTab("Reels"); } else { setTab("Home"); } }} onSignIn={() => setPhase("auth")} />
@@ -251,12 +322,12 @@ export default function AppIndex() {
   );
 }
 
-function SlowServerNotice({ visible }: { visible: boolean }) {
+function SlowServerNotice({ visible, offline }: { visible: boolean; offline: boolean }) {
   if (!visible) return null;
   return (
     <Animated.View entering={FadeIn.duration(240)} exiting={FadeOut.duration(240)} pointerEvents="none" accessibilityRole="alert" style={styles.wakingPill}>
-      <ActivityIndicator size="small" color={colors.cyan} />
-      <Text style={styles.wakingText}>Waking up server…</Text>
+      <ActivityIndicator size="small" color={offline ? colors.amber : colors.cyan} />
+      <Text style={styles.wakingText}>{offline ? "Offline / Waking server…" : "Waking up server…"}</Text>
     </Animated.View>
   );
 }
