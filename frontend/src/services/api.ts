@@ -58,15 +58,24 @@ export interface E2eePublicKeyJwk {
 
 export type AgeTier = "UNVERIFIED" | "UNDER_13" | "TEEN_13_17" | "ADULT_18_PLUS";
 
+export type NumberStatus = "PENDING_SN" | "PERMANENT_PN";
+
 export interface UserProfile {
   id: string;
   username: string;
   displayName: string;
+  email?: string | null;
   bio?: string | null;
   e2eePublicKey?: E2eePublicKeyJwk | null;
   /** Server-computed age group; never supplied by the client. */
   ageTier?: AgeTier;
   ageVerifiedAt?: string | null;
+  /** Server-allocated permanent Vyzu number (PN-xx). */
+  permanentNumber?: number | null;
+  /** Temporary Search Number (SN-xxx) while numberStatus is PENDING_SN. */
+  searchNumber?: string | null;
+  numberStatus?: NumberStatus;
+  searchNumberExpiresAt?: string | null;
 }
 
 export interface AuthResult {
@@ -691,6 +700,20 @@ export async function fetchMe() {
   const result = await request<{ user: UserProfile }>("/auth/me");
   await safelyMirror(() => mirrorProfile(result.user));
   return result;
+}
+
+/**
+ * Asks the server to reconcile the account's SN/PN state (promoting an expired
+ * temporary Search Number) and mirrors the authoritative identity into the
+ * encrypted local vault. The response never includes OTP codes or secrets.
+ */
+export async function syncIdentity(permanentNumberHint?: number) {
+  const result = await request<{ identity: UserProfile }>("/profile/sync-identity", {
+    method: "POST",
+    body: JSON.stringify(permanentNumberHint === undefined ? {} : { permanentNumberHint })
+  });
+  await safelyMirror(() => mirrorProfile(result.identity));
+  return result.identity;
 }
 
 export interface MentionCandidate {

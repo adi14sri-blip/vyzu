@@ -1,14 +1,20 @@
 import { Router } from "express";
+import { z } from "zod";
 import { getAuthenticatedUser } from "../auth";
 import { decideAgeVerification, parseVerifyAgeInput } from "../age.service";
 import { prisma } from "../db";
 import { HttpError } from "../errors";
+import { prepareUserIdentity } from "../number.service";
 import { redisRateLimit } from "../rate-limit";
 import { redis } from "../redis";
 
 export const profileRouter = Router();
 
 const verifyAgeLimiter = redisRateLimit({ windowMs: 10 * 60_000, limit: 12, namespace: "profile-verify-age" });
+const syncIdentitySchema = z.object({
+  // Validated but never trusted to choose a Permanent Number.
+  permanentNumberHint: z.number().int().positive().max(Number.MAX_SAFE_INTEGER).optional()
+});
 
 const PROFILE_SELECT = {
   id: true,
@@ -97,4 +103,20 @@ profileRouter.post("/verify-age", verifyAgeLimiter, async (request, response) =>
     ageVerifiedAt: profile.ageVerifiedAt,
     profile
   });
+});
+
+/**
+ * POST /v1/profile/sync-identity
+ * Reconciles the caller's number (promoting an expired 24h SN) and returns the
+ * authoritative identity snapshot used to refresh the encrypted local vault.
+ * Only safe identity metadata is returned; no OTP or credential ever is.
+ */
+profileRouter.post("/sync-identity", async (request, response) => {
+  const user = getAuthenticatedUser(request);
+  const input = syncIdentitySchema.parse(request.body ?? {});
+  const identity = await prepareUserIdentity(user.id, {
+    ...(input.permanentNumberHint === undefined ? {} : { permanentNumberHint: input.permanentNumberHint })
+  });
+  if (!identity) throw new HttpError(401, "User account is unavailable");
+  response.json({ identity });
 });

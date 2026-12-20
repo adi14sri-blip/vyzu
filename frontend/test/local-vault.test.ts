@@ -201,5 +201,73 @@ test("restoring a backup preserves the locally verified Firebase binding only fo
   assert.equal(restoredOther.firebaseUid, null);
 });
 
+test("vault identity stores only whitelisted metadata and never OTP codes or secrets", async () => {
+  const adapter = createMemoryVaultAdapter();
+  configureVaultStorage(adapter);
+  const expiring = new Date("2026-12-21T12:00:00.000Z").toISOString();
+  await mirrorProfile({
+    id: "user_numbers",
+    username: "number_user",
+    displayName: "Number User",
+    email: "numbers@example.com",
+    permanentNumber: null,
+    searchNumber: "417",
+    numberStatus: "PENDING_SN",
+    searchNumberExpiresAt: expiring,
+    ageVerifiedAt: "2026-12-20T11:00:00.000Z",
+    // Untrusted extras must be dropped before any encrypted write.
+    otpCode: "123456",
+    otp: "654321",
+    passwordHash: "hash",
+    accessToken: "token"
+  } as unknown as UserProfile);
+
+  const snapshot = await readActiveVault();
+  assert.ok(snapshot?.identity);
+  assert.deepEqual(Object.keys(snapshot.identity).sort(), [
+    "email",
+    "name",
+    "numberStatus",
+    "permanentNumber",
+    "searchNumber",
+    "searchNumberExpiresAt",
+    "username",
+    "verifiedAt"
+  ]);
+  assert.deepEqual(snapshot.identity, {
+    name: "Number User",
+    username: "number_user",
+    email: "numbers@example.com",
+    permanentNumber: null,
+    searchNumber: "417",
+    numberStatus: "PENDING_SN",
+    searchNumberExpiresAt: expiring,
+    verifiedAt: "2026-12-20T11:00:00.000Z"
+  });
+  const serializedIdentity = JSON.stringify(snapshot.identity);
+  for (const forbidden of ["123456", "654321", "passwordHash", "accessToken", "otp"]) {
+    assert.equal(serializedIdentity.includes(forbidden), false);
+  }
+  assert.equal("otpCode" in (snapshot.profile ?? {}), false);
+  assert.equal("otp" in (snapshot.profile ?? {}), false);
+
+  // Promotion refresh replaces the SN with the verified permanent number.
+  await mirrorProfile({
+    id: "user_numbers",
+    username: "number_user",
+    displayName: "Number User",
+    permanentNumber: 23,
+    searchNumber: null,
+    numberStatus: "PERMANENT_PN",
+    searchNumberExpiresAt: null
+  });
+  const promoted = await readActiveVault();
+  assert.equal(promoted?.identity?.permanentNumber, 23);
+  assert.equal(promoted?.identity?.numberStatus, "PERMANENT_PN");
+  assert.equal(promoted?.identity?.searchNumber, null);
+  // Existing profile fields survive the identity refresh.
+  assert.equal(promoted?.profile?.email, "numbers@example.com");
+});
+
 // Keep TypeScript aware that snapshot shape remains serializable for future tests.
 void (null as unknown as VaultSnapshot);

@@ -13,6 +13,7 @@ import {
 } from "react-native";
 import { Ionicons } from "@expo/vector-icons";
 import { AppButton, GlassSurface } from "../components/Primitives";
+import { NumberBadge } from "../components/NumberBadge";
 import { SPEECH_LANGS } from "../services/speech";
 import { usePreferences, type Density, type HiddenTab, type SendMode } from "../services/preferences";
 import {
@@ -291,6 +292,7 @@ export function SettingsScreen({
               <Text style={styles.overline}>SETTINGS</Text>
               <Text style={styles.title}>Comfort & Privacy Lab</Text>
               <Text style={styles.subtitle}>Tune how Vyzu looks, feels and protects you.</Text>
+              {authenticated ? <View style={styles.headerNumber}><NumberBadge user={user} showNote /></View> : null}
             </View>
             <Pressable accessibilityLabel="Close settings" onPress={onClose} style={styles.close}>
               <Ionicons name="close" size={19} color={colors.textMuted} />
@@ -585,6 +587,7 @@ const styles = StyleSheet.create({
   overline: { color: colors.textQuiet, fontSize: 8, letterSpacing: 1.4, fontWeight: "700", marginBottom: 3 },
   title: { color: colors.text, fontSize: 21, fontWeight: "800", letterSpacing: -0.5 },
   subtitle: { color: colors.textMuted, fontSize: 10, marginTop: 4 },
+  headerNumber: { marginTop: 7 },
   close: { width: 34, height: 34, borderRadius: 12, alignItems: "center", justifyContent: "center", backgroundColor: colors.surfaceElevated },
   content: { paddingBottom: 14 },
   sectionLabel: { color: colors.textQuiet, fontSize: 8, letterSpacing: 1.3, fontWeight: "800", marginTop: 18, marginBottom: 8 },

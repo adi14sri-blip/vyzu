@@ -2,6 +2,7 @@ import { Alert, Pressable, ScrollView, StyleSheet, Text, View, useWindowDimensio
 import { Ionicons } from "@expo/vector-icons";
 import { LinearGradient } from "expo-linear-gradient";
 import { AppButton, Avatar, GlassSurface, SectionHeading } from "../components/Primitives";
+import { NumberBadge } from "../components/NumberBadge";
 import { clearTokens, signOut as requestSignOut, type UserProfile } from "../services/api";
 import { colors, spacing } from "../theme/tokens";
 
@@ -66,6 +67,7 @@ export function ProfileStudio({
               <Ionicons name="sparkles" size={11} color={colors.violetLight} />
               <Text style={styles.profileBadgeText}>{authenticated ? "Creator profile" : "Preview profile"}</Text>
             </View>
+            {authenticated ? <View style={styles.numberBadgeRow}><NumberBadge user={user} showNote /></View> : null}
           </View>
           <Pressable onPress={() => onNotice("Profile editing is coming soon.")} style={styles.editIcon}>
             <Ionicons name="create-outline" size={17} color={colors.text} />
@@ -151,6 +153,7 @@ const styles = StyleSheet.create({
   profileHandle: { color: colors.textMuted, fontSize: 10, marginTop: 4 },
   profileBadge: { alignSelf: "flex-start", flexDirection: "row", alignItems: "center", gap: 4, borderRadius: 99, paddingHorizontal: 7, paddingVertical: 4, backgroundColor: "rgba(124,58,237,0.14)", marginTop: 7 },
   profileBadgeText: { color: colors.violetLight, fontSize: 8, fontWeight: "700" },
+  numberBadgeRow: { marginTop: 7 },
   editIcon: { width: 34, height: 34, borderRadius: 12, alignItems: "center", justifyContent: "center", backgroundColor: colors.surfaceElevated },
   profileBio: { color: "#D4D4D8", fontSize: 10, lineHeight: 15, marginTop: 14 },
   profileStats: { flexDirection: "row", justifyContent: "space-around", paddingVertical: 14, marginVertical: 14, borderTopWidth: 1, borderBottomWidth: 1, borderColor: colors.border },

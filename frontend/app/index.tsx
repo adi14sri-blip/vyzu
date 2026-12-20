@@ -18,6 +18,7 @@ import * as Haptics from "expo-haptics";
 import Animated, { FadeIn, FadeOut, useSharedValue, withSpring } from "react-native-reanimated";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 import { AppButton, BrandHeader, GlassSurface } from "../src/components/Primitives";
+import { NumberBadge } from "../src/components/NumberBadge";
 import { MotionSystem } from "../src/motion/MotionSystem";
 import { AuthScreen, SplashScreen } from "../src/features/AuthScreen";
 import { HomeScreen } from "../src/features/HomeScreen";
@@ -37,11 +38,12 @@ import {
   restoreTokens,
   storeTokens,
   createComment,
+  syncIdentity,
   subscribeSlowRequests,
   type FeedPost,
   type UserProfile
 } from "../src/services/api";
-import { bindVaultFirebaseUid, readActiveVault } from "../src/services/local-vault";
+import { bindVaultFirebaseUid, readActiveVault, type StoredIdentity } from "../src/services/local-vault";
 import { colors, radius, spacing } from "../src/theme/tokens";
 import { webShellStyle, webVerticalScrollStyle } from "../src/theme/web-scroll";
 
@@ -53,6 +55,19 @@ const tabs: Array<{ name: Tab; icon: "home-outline" | "play-circle-outline" | "a
   { name: "Hub", icon: "compass-outline", activeIcon: "compass" },
   { name: "Inbox", icon: "chatbubbles-outline", activeIcon: "chatbubbles" }
 ];
+
+/** Overlays the strictly-sanitized vault identity so PN/SN is visible before the server wakes. */
+function withVaultIdentity(profile: UserProfile, identity: StoredIdentity | null): UserProfile {
+  if (!identity) return profile;
+  return {
+    ...profile,
+    email: profile.email ?? identity.email,
+    permanentNumber: identity.permanentNumber,
+    searchNumber: identity.searchNumber,
+    numberStatus: identity.numberStatus,
+    searchNumberExpiresAt: identity.searchNumberExpiresAt
+  };
+}
 
 export default function AppIndex() {
   const [phase, setPhase] = useState<"boot" | "auth" | "app">("boot");
@@ -129,9 +144,10 @@ export default function AppIndex() {
         // Show the encrypted local vault immediately while a sleeping free-tier
         // server wakes; online identity still comes from the server-validated API.
         const cached = await readActiveVault().catch(() => null);
-        const canUseCache = Boolean(cached?.profile && cached.firebaseUid && cached.firebaseUid === firebaseUid);
+        const cachedProfile = cached?.profile ? withVaultIdentity(cached.profile, cached.identity) : null;
+        const canUseCache = Boolean(cachedProfile && cached?.firebaseUid && cached.firebaseUid === firebaseUid);
         const mePromise = fetchMe();
-        if (canUseCache && cached?.profile) {
+        if (canUseCache && cachedProfile) {
           const outcome = await Promise.race([
             mePromise.then((value) => ({ kind: "online" as const, value })),
             new Promise<{ kind: "cache" }>((resolve) => setTimeout(() => resolve({ kind: "cache" }), 2500))
@@ -144,12 +160,12 @@ export default function AppIndex() {
           }
           if (outcome.kind === "error") {
             if (isOfflineError(outcome.error)) {
-              finishWithSession(cached.profile, true);
+              finishWithSession(cachedProfile, true);
               return;
             }
             throw outcome.error;
           }
-          finishWithSession(cached.profile, true);
+          finishWithSession(cachedProfile, true);
           void mePromise
             .then(async ({ user: freshUser }) => {
               if (!active) return;
@@ -173,8 +189,9 @@ export default function AppIndex() {
         if (!active) return;
         if (firebaseVerified && isOfflineError(error)) {
           const cached = await readActiveVault().catch(() => null);
-          if (cached?.profile && cached.firebaseUid && cached.firebaseUid === firebaseUid) {
-            finishWithSession(cached.profile, true);
+          const cachedProfile = cached?.profile ? withVaultIdentity(cached.profile, cached.identity) : null;
+          if (cachedProfile && cached?.firebaseUid && cached.firebaseUid === firebaseUid) {
+            finishWithSession(cachedProfile, true);
             return;
           }
         }
@@ -214,6 +231,22 @@ export default function AppIndex() {
   useEffect(() => {
     if (phase === "app" && authenticated) refreshFeed();
   }, [phase, authenticated, refreshFeed]);
+
+  // Once online, verify the identity (promoting an expired SN) and refresh the
+  // encrypted vault. The vault already showed the cached PN/SN during boot.
+  useEffect(() => {
+    if (phase !== "app" || !authenticated || offline) return;
+    let active = true;
+    void syncIdentity()
+      .then((identity) => {
+        if (!active) return;
+        setUser((current) => (current && current.id === identity.id ? { ...current, ...identity } : current));
+      })
+      .catch(() => undefined);
+    return () => {
+      active = false;
+    };
+  }, [phase, authenticated, offline]);
 
   const handleAuthenticated = async (result: { user: UserProfile; accessToken: string; refreshToken: string }) => {
     await storeTokens(result);
@@ -362,7 +395,7 @@ function SideNav({ tabs, activeTab, onSelect, user, authenticated, onSignIn, onO
       })}
         <Pressable onPress={onOpenSettings} style={styles.sideNavItem} accessibilityLabel="Open Settings"><Ionicons name="options-outline" size={19} color={colors.textMuted} /><Text style={styles.sideNavText}>Settings</Text></Pressable>
       </View>
-      <View style={styles.sideNavBottom}><View style={styles.sidebarHint}><Ionicons name="sparkles-outline" size={16} color={colors.cyan} /><Text style={styles.sidebarHintText}>A kinder corner{`\n`}of the internet.</Text></View><Pressable onPress={authenticated ? () => onSelect("Inbox") : onSignIn} style={styles.sideProfile}><View style={styles.sideAvatar}><Text style={styles.sideAvatarText}>{user?.displayName.slice(0, 1) ?? "Y"}</Text></View><View style={{ flex: 1 }}><Text style={styles.sideUser}>{user?.displayName ?? "Explore Vyzu"}</Text><Text style={styles.sideHandle}>{authenticated ? `@${user?.username}` : "Preview mode"}</Text></View><Ionicons name="ellipsis-horizontal" size={17} color={colors.textMuted} /></Pressable></View>
+      <View style={styles.sideNavBottom}><View style={styles.sidebarHint}><Ionicons name="sparkles-outline" size={16} color={colors.cyan} /><Text style={styles.sidebarHintText}>A kinder corner{`\n`}of the internet.</Text></View><Pressable onPress={authenticated ? () => onSelect("Inbox") : onSignIn} style={styles.sideProfile}><View style={styles.sideAvatar}><Text style={styles.sideAvatarText}>{user?.displayName.slice(0, 1) ?? "Y"}</Text></View><View style={{ flex: 1 }}><Text style={styles.sideUser}>{user?.displayName ?? "Explore Vyzu"}</Text><Text style={styles.sideHandle}>{authenticated ? `@${user?.username}` : "Preview mode"}</Text>{authenticated && user ? <View style={styles.sideNumber}><NumberBadge user={user} size="sm" /></View> : null}</View><Ionicons name="ellipsis-horizontal" size={17} color={colors.textMuted} /></Pressable></View>
     </View>
   );
 }
@@ -407,6 +440,7 @@ const styles = StyleSheet.create({
   sideAvatarText: { color: "#FFFFFF", fontSize: 15, fontWeight: "800" },
   sideUser: { color: colors.text, fontSize: 11, fontWeight: "700" },
   sideHandle: { color: colors.textQuiet, fontSize: 9, marginTop: 3 },
+  sideNumber: { marginTop: 5 },
   wakingPill: { position: "absolute", top: Platform.OS === "web" ? 14 : 48, alignSelf: "center", zIndex: 40, flexDirection: "row", alignItems: "center", gap: 7, height: 30, paddingHorizontal: 12, borderRadius: 99, backgroundColor: "rgba(17,17,22,0.82)", borderWidth: 1, borderColor: colors.border, shadowColor: "#000000", shadowOpacity: 0.25, shadowRadius: 8, shadowOffset: { width: 0, height: 2 } },
   wakingText: { color: colors.textMuted, fontSize: 10, fontWeight: "600", letterSpacing: 0.2 },
   toast: { position: "absolute", bottom: Platform.OS === "web" ? 78 : 81, left: 15, right: 15, alignSelf: "center", maxWidth: 520, minHeight: 46, borderRadius: 15, paddingHorizontal: 13, flexDirection: "row", alignItems: "center", gap: 9, backgroundColor: "#202027", borderWidth: 1, borderColor: colors.borderStrong, shadowColor: "#000000", shadowOpacity: 0.28, shadowRadius: 12, shadowOffset: { width: 0, height: 4 }, elevation: 8 },

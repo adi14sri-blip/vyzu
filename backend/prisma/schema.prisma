@@ -196,6 +196,21 @@ enum AgeTier {
   ADULT_18_PLUS
 }
 
+/// New accounts start with a temporary Search Number (SN) that is promoted to
+/// a permanent, server-allocated number (PN) after the 24h window.
+enum UserNumberStatus {
+  PENDING_SN
+  PERMANENT_PN
+}
+
+/// Single-row atomic counters. `USER_PN` is the monotonic Permanent Number
+/// sequence; allocation happens inside one transaction that also locks the
+/// counter row so concurrent promotions can never collide.
+model SystemCounter {
+  key   String @id @db.VarChar(64)
+  value Int    @default(0)
+}
+
 model User {
   id                    String                @id @default(cuid())
   username              String                @unique @db.VarChar(30)
@@ -217,6 +232,15 @@ model User {
   ageVerifiedAt         DateTime?             @db.Timestamptz(6)
   locale                String                @default("en")
   timezone              String                @default("UTC")
+  /// Permanent Vyzu number (PN). Server-allocated, monotonic and unique.
+  permanentNumber       Int?                  @unique
+  /// Temporary Search Number (SN), unique among active SNs and cleared on promotion.
+  searchNumber          String?               @unique @db.VarChar(8)
+  searchNumberIssuedAt  DateTime?             @db.Timestamptz(6)
+  searchNumberExpiresAt DateTime?             @db.Timestamptz(6)
+  numberStatus          UserNumberStatus      @default(PENDING_SN)
+  /// Lightweight last-seen marker used to distinguish active vs returning users.
+  lastSeenAt            DateTime?             @db.Timestamptz(6)
   createdAt             DateTime              @default(now()) @db.Timestamptz(6)
   updatedAt             DateTime              @updatedAt @db.Timestamptz(6)
   deletedAt             DateTime?             @db.Timestamptz(6)

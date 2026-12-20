@@ -1,4 +1,4 @@
-import type { ConversationSummary, InboxMessage, InboxNote, UserProfile } from "./api";
+import type { ConversationSummary, InboxMessage, InboxNote, NumberStatus, UserProfile } from "./api";
 
 /**
  * Local-first encrypted vault.
@@ -35,12 +35,29 @@ export interface VaultCipherEnvelope {
   ct: string;
 }
 
+/**
+ * Strictly sanitized identity record mirrored into the encrypted vault.
+ * Only safe public metadata is ever stored here — never OTP codes, hashes,
+ * tokens, passwords or any other credentials.
+ */
+export interface StoredIdentity {
+  name: string;
+  username: string;
+  email: string | null;
+  permanentNumber: number | null;
+  searchNumber: string | null;
+  numberStatus: NumberStatus;
+  searchNumberExpiresAt: string | null;
+  verifiedAt: string | null;
+}
+
 export interface VaultSnapshot {
   version: 1;
   updatedAt: string;
   ownerId: string | null;
   firebaseUid: string | null;
   profile: UserProfile | null;
+  identity: StoredIdentity | null;
   preferences: unknown | null;
   conversations: ConversationSummary[];
   messages: Record<string, InboxMessage[]>;
@@ -463,11 +480,97 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return Boolean(value && typeof value === "object" && !Array.isArray(value));
 }
 
+const AGE_TIERS: readonly string[] = ["UNVERIFIED", "UNDER_13", "TEEN_13_17", "ADULT_18_PLUS"];
+
+function sanitizeE2eeKey(raw: unknown): UserProfile["e2eePublicKey"] {
+  if (!isRecord(raw)) return undefined;
+  if (raw.kty !== "EC" || raw.crv !== "P-256" || typeof raw.x !== "string" || typeof raw.y !== "string") return undefined;
+  return { kty: "EC", crv: "P-256", x: raw.x, y: raw.y };
+}
+
+/**
+ * Whitelists profile fields before they can ever enter the encrypted vault.
+ * Unknown keys (for example an OTP code or token) are dropped, never stored.
+ */
 function sanitizeProfile(raw: unknown): UserProfile | null {
   if (!isRecord(raw)) return null;
   const { id, username, displayName } = raw;
   if (typeof id !== "string" || typeof username !== "string" || typeof displayName !== "string") return null;
-  return { ...(raw as unknown as UserProfile) };
+  const profile: UserProfile = { id, username, displayName };
+  if (typeof raw.email === "string" || raw.email === null) profile.email = raw.email;
+  if (typeof raw.bio === "string" || raw.bio === null) profile.bio = raw.bio;
+  const key = sanitizeE2eeKey(raw.e2eePublicKey);
+  if (key) profile.e2eePublicKey = key;
+  if (typeof raw.ageTier === "string" && AGE_TIERS.includes(raw.ageTier)) {
+    profile.ageTier = raw.ageTier as UserProfile["ageTier"];
+  }
+  if (typeof raw.ageVerifiedAt === "string" || raw.ageVerifiedAt === null) profile.ageVerifiedAt = raw.ageVerifiedAt;
+  if (typeof raw.permanentNumber === "number" && Number.isInteger(raw.permanentNumber) && raw.permanentNumber > 0) {
+    profile.permanentNumber = raw.permanentNumber;
+  } else if (raw.permanentNumber === null) {
+    profile.permanentNumber = null;
+  }
+  if (typeof raw.searchNumber === "string" && /^\d{3,4}$/.test(raw.searchNumber)) {
+    profile.searchNumber = raw.searchNumber;
+  } else if (raw.searchNumber === null) {
+    profile.searchNumber = null;
+  }
+  if (raw.numberStatus === "PENDING_SN" || raw.numberStatus === "PERMANENT_PN") {
+    profile.numberStatus = raw.numberStatus;
+  }
+  if (typeof raw.searchNumberExpiresAt === "string" && Number.isFinite(Date.parse(raw.searchNumberExpiresAt))) {
+    profile.searchNumberExpiresAt = new Date(raw.searchNumberExpiresAt).toISOString();
+  } else if (raw.searchNumberExpiresAt === null) {
+    profile.searchNumberExpiresAt = null;
+  }
+  return profile;
+}
+
+function sanitizeIdentity(raw: unknown): StoredIdentity | null {
+  if (!isRecord(raw)) return null;
+  const name = typeof raw.name === "string" ? raw.name.slice(0, 80) : null;
+  const username = typeof raw.username === "string" ? raw.username.slice(0, 30) : null;
+  if (!name || !username) return null;
+  const permanentNumber =
+    typeof raw.permanentNumber === "number" && Number.isInteger(raw.permanentNumber) && raw.permanentNumber > 0
+      ? raw.permanentNumber
+      : null;
+  const searchNumber =
+    typeof raw.searchNumber === "string" && /^\d{3,4}$/.test(raw.searchNumber) ? raw.searchNumber : null;
+  const numberStatus: NumberStatus = raw.numberStatus === "PERMANENT_PN" || permanentNumber !== null ? "PERMANENT_PN" : "PENDING_SN";
+  const searchNumberExpiresAt =
+    typeof raw.searchNumberExpiresAt === "string" && Number.isFinite(Date.parse(raw.searchNumberExpiresAt))
+      ? new Date(raw.searchNumberExpiresAt).toISOString()
+      : null;
+  const verifiedAt =
+    typeof raw.verifiedAt === "string" && Number.isFinite(Date.parse(raw.verifiedAt))
+      ? new Date(raw.verifiedAt).toISOString()
+      : null;
+  return {
+    name,
+    username,
+    email: typeof raw.email === "string" ? raw.email.slice(0, 320) : null,
+    permanentNumber,
+    searchNumber,
+    numberStatus,
+    searchNumberExpiresAt,
+    verifiedAt
+  };
+}
+
+function identityFromProfile(profile: UserProfile): StoredIdentity | null {
+  const hasNumber = typeof profile.permanentNumber === "number" || typeof profile.searchNumber === "string";
+  if (!hasNumber) return null;
+  return sanitizeIdentity({
+    name: profile.displayName,
+    username: profile.username,
+    email: profile.email ?? null,
+    permanentNumber: profile.permanentNumber ?? null,
+    searchNumber: profile.searchNumber ?? null,
+    numberStatus: profile.numberStatus ?? (typeof profile.permanentNumber === "number" ? "PERMANENT_PN" : "PENDING_SN"),
+    searchNumberExpiresAt: profile.searchNumberExpiresAt ?? null,
+    verifiedAt: profile.ageVerifiedAt ?? null
+  });
 }
 
 function sanitizeSnapshot(raw: unknown): VaultSnapshot | null {
@@ -492,6 +595,7 @@ function sanitizeSnapshot(raw: unknown): VaultSnapshot | null {
     ownerId: typeof raw.ownerId === "string" ? raw.ownerId : profile?.id ?? null,
     firebaseUid: typeof raw.firebaseUid === "string" ? raw.firebaseUid : null,
     profile,
+    identity: sanitizeIdentity(raw.identity) ?? (profile ? identityFromProfile(profile) : null),
     preferences: raw.preferences ?? null,
     conversations: Array.isArray(raw.conversations)
       ? (raw.conversations.filter(isRecord) as unknown as ConversationSummary[])
@@ -510,6 +614,7 @@ export function emptyVaultSnapshot(patch: Partial<VaultSnapshot> = {}): VaultSna
     ownerId: null,
     firebaseUid: null,
     profile: null,
+    identity: null,
     preferences: null,
     conversations: [],
     messages: {},
@@ -609,11 +714,16 @@ export async function mirrorProfile(profile: UserProfile): Promise<void> {
     const sameOwner = current?.ownerId === profile.id;
     const prefs = current?.preferences ?? (await readPreferences());
     const base = sameOwner && current ? current : emptyVaultSnapshot({ preferences: prefs });
+    const mergedProfile: UserProfile = sameOwner && current?.profile
+      ? { ...current.profile, ...profile }
+      : profile;
+    const identity = identityFromProfile(mergedProfile) ?? (sameOwner ? current?.identity ?? null : null);
     return {
       ...base,
       ownerId: profile.id,
       firebaseUid: sameOwner && current ? current.firebaseUid : base.firebaseUid,
-      profile
+      profile: mergedProfile,
+      identity
     };
   });
 }

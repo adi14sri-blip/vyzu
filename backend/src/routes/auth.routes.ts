@@ -5,6 +5,7 @@ import { z } from "zod";
 import { authenticate, createSession, getAuthenticatedUser, hashPassword, refreshSession, revokeRefreshToken, verifyPassword } from "../auth";
 import { prisma } from "../db";
 import { HttpError } from "../errors";
+import { prepareUserIdentity } from "../number.service";
 import { generateOtpCode, hashOtp, sendEmailOtp, verifyOtpHash } from "../otp.service";
 import { redisRateLimit } from "../rate-limit";
 import { redis } from "../redis";
@@ -146,7 +147,9 @@ authRouter.post("/otp/email/verify", async (request, response) => {
     create: { userId: user.id, provider: AuthProvider.EMAIL, providerSubject: email, verifiedAt: new Date() },
     update: { verifiedAt: new Date() }
   });
-  response.json({ user, ...await createSession(user) });
+  const identity = await prepareUserIdentity(user.id);
+  if (!identity) throw new HttpError(401, "Invalid or expired sign-in code");
+  response.json({ user: identity, ...await createSession(identity) });
 });
 
 /**
@@ -162,7 +165,8 @@ authRouter.post("/supabase/session", credentialLimiter, async (request, response
     ...(input.name ? { name: input.name } : {}),
     ...(input.username ? { username: input.username } : {})
   });
-  response.json({ user, ...await createSession(user) });
+  const identity = (await prepareUserIdentity(user.id)) ?? user;
+  response.json({ user: identity, ...await createSession(identity) });
 });
 
 authRouter.post("/signup", credentialLimiter, async (request, response) => {
@@ -186,7 +190,9 @@ authRouter.post("/signup", credentialLimiter, async (request, response) => {
     await transaction.userSettings.create({ data: { userId: account.id } });
     return account;
   });
-  response.status(201).json({ user, ...await createSession(user) });
+  const identity = await prepareUserIdentity(user.id);
+  if (!identity) throw new HttpError(500, "Could not finish creating your account");
+  response.status(201).json({ user: identity, ...await createSession(identity) });
 });
 
 authRouter.post("/signin", credentialLimiter, async (request, response) => {
@@ -198,15 +204,11 @@ authRouter.post("/signin", credentialLimiter, async (request, response) => {
   if (!identity?.passwordHash || identity.user.deletedAt || !(await verifyPassword(input.password, identity.passwordHash))) {
     throw new HttpError(401, "Invalid email or password");
   }
+  const user = await prepareUserIdentity(identity.user.id);
+  if (!user) throw new HttpError(401, "Invalid email or password");
   response.json({
-    user: {
-      id: identity.user.id,
-      username: identity.user.username,
-      displayName: identity.user.displayName,
-      ageTier: identity.user.ageTier,
-      ageVerifiedAt: identity.user.ageVerifiedAt
-    },
-    ...await createSession(identity.user)
+    user,
+    ...await createSession(user)
   });
 });
 
@@ -223,12 +225,14 @@ authRouter.post("/logout", authenticate, async (request, response) => {
 
 authRouter.get("/me", authenticate, async (request, response) => {
   const user = getAuthenticatedUser(request);
+  await prepareUserIdentity(user.id);
   const profile = await prisma.user.findUniqueOrThrow({
     where: { id: user.id },
     select: {
       id: true,
       username: true,
       displayName: true,
+      email: true,
       bio: true,
       website: true,
       isPrivate: true,
@@ -237,6 +241,11 @@ authRouter.get("/me", authenticate, async (request, response) => {
       e2eePublicKey: true,
       ageTier: true,
       ageVerifiedAt: true,
+      permanentNumber: true,
+      searchNumber: true,
+      searchNumberIssuedAt: true,
+      searchNumberExpiresAt: true,
+      numberStatus: true,
       createdAt: true
     }
   });
