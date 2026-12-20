@@ -1,4 +1,4 @@
-import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { Suspense, lazy, memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   FlatList,
   Image,
@@ -19,63 +19,69 @@ import {
 import { Ionicons } from "@expo/vector-icons";
 import { LinearGradient } from "expo-linear-gradient";
 import Animated, { FadeInDown } from "react-native-reanimated";
-import { AppButton, Avatar, BrandHeader, GlassCard, GlassSurface, SectionHeading, Surface } from "../components/Primitives";
-import { demoPeople, demoPosts } from "./demo-data";
+import { Avatar, BrandHeader, GlassCard, GlassSurface, SectionHeading } from "../components/Primitives";
 import { AgeVerifierModal } from "./AgeVerifierModal";
-import { BlueskyPostCard } from "./BlueskyPostCard";
+import { BlueskyPostCard, type BlueskyCardInteraction } from "./BlueskyPostCard";
 import { PeerTubePlayer } from "./PeerTubePlayer";
-import type { BlueskyFeedItem, FeedPost, ReelItem, UserProfile } from "../services/api";
+import type {
+  BlueskyFeedItem,
+  ExternalInteractionSummary,
+  FeedPost,
+  ReelItem,
+  UserProfile
+} from "../services/api";
 import {
+  bookmarkExternalItem,
   fetchBlueskyFeed,
+  fetchExternalInteractionBatch,
   fetchMediaPlayback,
   fetchPeerTubeFeed,
   getApiUrl,
   getReportedBlueskyIds,
   getReportedPeerTubeIds,
+  likeExternalItem,
   rememberReportedBlueskyId,
   rememberReportedPeerTubeId,
   removeReaction,
   reportBlueskyPost,
   reportPeerTubeVideo,
+  unbookmarkExternalItem,
+  unlikeExternalItem,
   updateReaction
 } from "../services/api";
+import type { ExternalCommentsSheetProps, ExternalOriginTarget, ExternalSheetSource } from "./ExternalCommentsSheet";
 import { usePreferences } from "../services/preferences";
 import { colors, radius, spacing } from "../theme/tokens";
 import { webVerticalScrollStyle } from "../theme/web-scroll";
 
-const postArts = [
-  { colors: ["#231047", "#4C1D95", "#0E7490"], line: "A little\nmore color.", label: "NOTES FROM MAYA’S STUDIO", tag: "CREATIVE LIFE" },
-  { colors: ["#062F2B", "#065F46", "#155E75"], line: "Take the\nlong way.", label: "FIELD NOTES · 07:42 AM", tag: "OUTDOORS" },
-  { colors: ["#40130C", "#9A3412", "#713F12"], line: "Made with\na little love.", label: "SUNDAY TABLE", tag: "GOOD FOOD" }
-] as const;
-const reactions = ["❤️", "🥰", "👏", "😂", "✨", "🙌"];
+const ExternalCommentsSheet = lazy(() => import("./ExternalCommentsSheet"));
+
 type HomeFeedEntry =
   | { kind: "post"; key: string; post: FeedPost }
   | { kind: "bluesky"; key: string; post: BlueskyFeedItem };
+
+interface CommentTarget {
+  source: ExternalSheetSource;
+  externalId: string;
+  origin: ExternalOriginTarget;
+  title?: string;
+}
+
 const imagePostArtworkStyle: ImageStyle = {
   height: 188,
   borderRadius: 16,
-  padding: 16,
-  justifyContent: "space-between",
   overflow: "hidden"
 };
 
-function StoryRail({ onStory }: { onStory: (name: string) => void }) {
-  return (
-    <GlassSurface intensity={18} style={styles.storyCard}>
-      <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={styles.storyRail}>
-        {demoPeople.map((person, index) => (
-          <Pressable key={person.username} onPress={() => onStory(person.name)} style={styles.storyItem}>
-            <View style={[styles.storyRing, index === 0 && styles.storyRingOwn, index > 0 && { borderColor: `${person.color[0]}B0` }]}>
-              <Avatar initials={person.initials} colors={person.color} size={index === 0 ? 53 : 51} />
-              {index === 0 ? <View style={styles.storyAdd}><Ionicons name="add" size={14} color="#FFFFFF" /></View> : null}
-            </View>
-            <Text numberOfLines={1} style={styles.storyName}>{person.name}</Text>
-          </Pressable>
-        ))}
-      </ScrollView>
-    </GlassSurface>
-  );
+const EMPTY_INTERACTION: BlueskyCardInteraction = {
+  vyzuLikesCount: 0,
+  likedByMe: false,
+  bookmarkedByMe: false,
+  vyzuCommentsCount: 0
+};
+
+function slugForExternalId(externalId: string): ExternalSheetSource {
+  return externalId.startsWith("peertube:") ? "peertube" : "bluesky";
 }
 
 const PostCard = memo(function PostCard({
@@ -83,26 +89,27 @@ const PostCard = memo(function PostCard({
   index,
   authenticated,
   onComment,
+  onSignIn,
   onNotice
 }: {
   post: FeedPost;
   index: number;
   authenticated: boolean;
   onComment: (post: FeedPost) => void;
+  onSignIn: () => void;
   onNotice: (message: string) => void;
 }) {
   const [liked, setLiked] = useState(false);
-  const [saved, setSaved] = useState(false);
   const [count, setCount] = useState(post._count?.reactions ?? 0);
   const [mediaUrl, setMediaUrl] = useState<string | null>(null);
   const { prefs } = usePreferences();
-  const art = postArts[index % postArts.length]!;
   const initials = post.author.displayName.split(" ").map((name) => name[0]).join("").slice(0, 2).toUpperCase();
   const colorset = index % 3 === 0 ? ["#7C3AED", "#EC4899"] as const : index % 3 === 1 ? ["#0891B2", "#2563EB"] as const : ["#F97316", "#E11D48"] as const;
   const time = useMemo(() => {
     const minutes = Math.max(1, Math.floor((Date.now() - new Date(post.createdAt).getTime()) / 60_000));
     if (minutes < 60) return `${minutes}m`;
-    return `${Math.floor(minutes / 60)}h`;
+    if (minutes < 60 * 24) return `${Math.floor(minutes / 60)}h`;
+    return `${Math.floor(minutes / 1440)}d`;
   }, [post.createdAt]);
 
   useEffect(() => {
@@ -123,13 +130,13 @@ const PostCard = memo(function PostCard({
   }, [post.media, onNotice]);
 
   const toggleLike = async () => {
+    if (!authenticated) {
+      onSignIn();
+      return;
+    }
     const nextLiked = !liked;
     setLiked(nextLiked);
     setCount((value) => Math.max(0, value + (nextLiked ? 1 : -1)));
-    if (!authenticated || post.id.startsWith("demo-")) {
-      if (authenticated) onNotice("Sample post reaction is only a local preview.");
-      return;
-    }
     try {
       if (nextLiked) await updateReaction(post.id, "LOVE");
       else await removeReaction(post.id);
@@ -140,8 +147,16 @@ const PostCard = memo(function PostCard({
     }
   };
 
+  const reply = () => {
+    if (!authenticated) {
+      onSignIn();
+      return;
+    }
+    onComment(post);
+  };
+
   return (
-    <Animated.View entering={FadeInDown.delay(index * 70).duration(360)}>
+    <Animated.View entering={FadeInDown.delay(Math.min(index, 6) * 60).duration(340)}>
       <GlassSurface intensity={16} style={styles.postCard}>
         <View style={styles.postHeader}>
           <Avatar initials={initials} colors={colorset} size={42} />
@@ -161,33 +176,23 @@ const PostCard = memo(function PostCard({
               ) : null}
             </View>
           </View>
-          <Pressable onPress={() => onNotice("More post actions are coming soon.")} hitSlop={9}><Ionicons name="ellipsis-horizontal" size={21} color={colors.textMuted} /></Pressable>
+          <Pressable onPress={() => onNotice("More post actions are coming soon.")} hitSlop={9} accessibilityLabel="More post actions"><Ionicons name="ellipsis-horizontal" size={21} color={colors.textMuted} /></Pressable>
         </View>
         {post.caption ? <Text style={[styles.postCaption, { fontSize: prefs.fontSize, lineHeight: Math.round(prefs.fontSize * 1.5) }]}>{post.caption}</Text> : null}
-        <Pressable onPress={toggleLike} accessibilityLabel="React to this post">
-          {mediaUrl ? <Image source={{ uri: mediaUrl }} resizeMode="cover" style={imagePostArtworkStyle} /> : (
-            <LinearGradient colors={[...art.colors]} start={{ x: 0, y: 1 }} end={{ x: 1, y: 0 }} style={styles.postArtwork}>
-              <View style={styles.artHalo} />
-              <View style={styles.artShapeLarge} />
-              <View style={styles.artShapeSmall} />
-              <View style={styles.artworkTop}><Text style={styles.artworkLabel}>{art.label}</Text><Ionicons name="sparkles" size={14} color="rgba(255,255,255,0.82)" /></View>
-              <Text style={styles.artworkHeadline}>{art.line}</Text>
-              <View style={styles.artworkBottom}><Text style={styles.artworkTag}>{art.tag}</Text><Text style={styles.artworkSignature}>vyzu ✳</Text></View>
-            </LinearGradient>
-          )}
-        </Pressable>
+        {mediaUrl ? (
+          <Pressable onPress={() => { void toggleLike(); }} accessibilityLabel="React to this post">
+            <Image source={{ uri: mediaUrl }} resizeMode="cover" style={imagePostArtworkStyle} />
+          </Pressable>
+        ) : null}
         <View style={styles.reactionSummary}>
-          <View style={styles.reactionFaces}><Text style={styles.reactionEmoji}>❤️</Text><Text style={[styles.reactionEmoji, { marginLeft: -4 }]}>✨</Text><Text style={[styles.reactionEmoji, { marginLeft: -4 }]}>🙌</Text></View>
-          <Text style={styles.summaryText}><Text style={styles.summaryStrong}>{count.toLocaleString()}</Text> good feelings</Text>
-          <Text style={[styles.summaryText, { marginLeft: "auto" }]}>{post._count?.comments ?? 0} replies</Text>
+          <Text style={styles.summaryText}><Text style={styles.summaryStrong}>{count.toLocaleString()}</Text> {count === 1 ? "reaction" : "reactions"}</Text>
+          <Text style={[styles.summaryText, { marginLeft: "auto" }]}>{post._count?.comments ?? 0} {(post._count?.comments ?? 0) === 1 ? "reply" : "replies"}</Text>
         </View>
         <View style={styles.postActions}>
-          <Pressable onPress={toggleLike} style={styles.postAction}><Ionicons name={liked ? "heart" : "heart-outline"} size={20} color={liked ? colors.rose : colors.textMuted} /><Text style={[styles.actionText, liked && { color: colors.rose }]}>Love</Text></Pressable>
-          <Pressable onPress={() => onComment(post)} style={styles.postAction}><Ionicons name="chatbubble-ellipses-outline" size={19} color={colors.textMuted} /><Text style={styles.actionText}>Reply</Text></Pressable>
-          <Pressable onPress={() => onNotice("Share sheet is coming soon.")} style={styles.postAction}><Ionicons name="paper-plane-outline" size={19} color={colors.textMuted} /><Text style={styles.actionText}>Send</Text></Pressable>
-          <Pressable onPress={() => setSaved((value) => !value)} style={styles.saveAction}><Ionicons name={saved ? "bookmark" : "bookmark-outline"} size={20} color={saved ? colors.violetLight : colors.textMuted} /></Pressable>
+          <Pressable onPress={() => { void toggleLike(); }} style={styles.postAction} accessibilityRole="button" accessibilityLabel={liked ? "Remove your love reaction" : "Love this post"}><Ionicons name={liked ? "heart" : "heart-outline"} size={20} color={liked ? colors.rose : colors.textMuted} /><Text style={[styles.actionText, liked && { color: colors.rose }]}>Love</Text></Pressable>
+          <Pressable onPress={reply} style={styles.postAction} accessibilityRole="button" accessibilityLabel="Reply to this post"><Ionicons name="chatbubble-ellipses-outline" size={19} color={colors.textMuted} /><Text style={styles.actionText}>Reply</Text></Pressable>
+          <Pressable onPress={() => onNotice("Sharing posts in messages is coming soon.")} style={styles.postAction} accessibilityRole="button" accessibilityLabel="Send this post"><Ionicons name="paper-plane-outline" size={19} color={colors.textMuted} /><Text style={styles.actionText}>Send</Text></Pressable>
         </View>
-        <View style={styles.quickReactions}>{reactions.map((reaction) => <Pressable key={reaction} onPress={() => { if (!liked) void toggleLike(); onNotice(`You sent ${reaction}`); }} style={styles.quickReaction}><Text style={styles.quickReactionText}>{reaction}</Text></Pressable>)}</View>
       </GlassSurface>
     </Animated.View>
   );
@@ -225,18 +230,25 @@ export function HomeScreen({
   const [feedFilter, setFeedFilter] = useState<"following" | "close" | "topics">("following");
   const [peerTubeItems, setPeerTubeItems] = useState<ReelItem[]>([]);
   const [blueskyItems, setBlueskyItems] = useState<BlueskyFeedItem[]>([]);
+  const [externalInteractions, setExternalInteractions] = useState<Record<string, ExternalInteractionSummary>>({});
+  const interactionsRef = useRef<Record<string, ExternalInteractionSummary>>({});
+  const [commentTarget, setCommentTarget] = useState<CommentTarget | null>(null);
   const [playingPeerId, setPlayingPeerId] = useState<string | null>(null);
   const [ageGateVisible, setAgeGateVisible] = useState(false);
   const [reportingPeerId, setReportingPeerId] = useState<string | null>(null);
   const [reportingBlueskyId, setReportingBlueskyId] = useState<string | null>(null);
   const pendingPeerPlayRef = useRef<string | null>(null);
-  const pendingBlueskyUrlRef = useRef<string | null>(null);
   const listRef = useRef<FlatList<HomeFeedEntry>>(null);
   const scrollOffsetRef = useRef(0);
   const viewportHeightRef = useRef(0);
   const { prefs } = usePreferences();
   const { width } = useWindowDimensions();
   const maxWidth = width > 800 ? 680 : 620;
+
+  const applyInteraction = useCallback((summary: ExternalInteractionSummary) => {
+    interactionsRef.current = { ...interactionsRef.current, [summary.externalId]: summary };
+    setExternalInteractions(interactionsRef.current);
+  }, []);
 
   // Keyboard scrolling for desktop web (Arrow keys + Page keys).
   useEffect(() => {
@@ -300,6 +312,33 @@ export function HomeScreen({
     return () => { active = false; };
   }, [authenticated, user?.id, user?.ageTier]);
 
+  // Live native Like/Bookmark/Comment counts for the visible external items.
+  useEffect(() => {
+    if (!authenticated) {
+      interactionsRef.current = {};
+      setExternalInteractions({});
+      return;
+    }
+    const items = [
+      ...peerTubeItems.map((item) => ({ source: "peertube" as const, externalId: item.id })),
+      ...blueskyItems.map((item) => ({ source: "bluesky" as const, externalId: item.id }))
+    ];
+    if (!items.length) return;
+    let active = true;
+    void fetchExternalInteractionBatch(items)
+      .then((result) => {
+        if (!active) return;
+        const next = { ...interactionsRef.current };
+        for (const summary of result.items) next[summary.externalId] = summary;
+        interactionsRef.current = next;
+        setExternalInteractions(next);
+      })
+      .catch(() => {
+        // Counts stay at zero until the next refresh; interactions still work on tap.
+      });
+    return () => { active = false; };
+  }, [authenticated, peerTubeItems, blueskyItems]);
+
   useEffect(() => {
     if (playingPeerId && !peerTubeItems.some((item) => item.id === playingPeerId)) {
       setPlayingPeerId(null);
@@ -326,7 +365,6 @@ export function HomeScreen({
 
   const closeAgeGate = () => {
     pendingPeerPlayRef.current = null;
-    pendingBlueskyUrlRef.current = null;
     setAgeGateVisible(false);
   };
 
@@ -336,26 +374,118 @@ export function HomeScreen({
       const pending = pendingPeerPlayRef.current;
       pendingPeerPlayRef.current = null;
       if (pending) setPlayingPeerId(pending);
-      const pendingBlueskyUrl = pendingBlueskyUrlRef.current;
-      pendingBlueskyUrlRef.current = null;
-      if (pendingBlueskyUrl) {
-        void Linking.openURL(pendingBlueskyUrl).catch(() => onNotice("Could not open Bluesky."));
-      }
     }
   };
 
-  const canOpenExternal = Boolean(
-    authenticated && user?.ageTier && user.ageTier !== "UNVERIFIED" && user.ageTier !== "UNDER_13"
-  );
-
-  const openBlueskyPost = useCallback((item: BlueskyFeedItem) => {
-    if (!canOpenExternal) {
-      pendingBlueskyUrlRef.current = item.url;
-      setAgeGateVisible(true);
+  const toggleExternalLike = useCallback(async (source: ExternalSheetSource, externalId: string) => {
+    if (!authenticated) {
+      onSignIn();
       return;
     }
-    void Linking.openURL(item.url).catch(() => onNotice("Could not open Bluesky."));
-  }, [canOpenExternal, onNotice]);
+    const current = interactionsRef.current[externalId];
+    const wasLiked = current?.likedByMe ?? false;
+    const base: ExternalInteractionSummary = current ?? {
+      source: source === "peertube" ? "PEERTUBE" : "BLUESKY",
+      externalId,
+      vyzuLikesCount: 0,
+      likedByMe: false,
+      bookmarkedByMe: false,
+      commentsCount: 0
+    };
+    applyInteraction({
+      ...base,
+      likedByMe: !wasLiked,
+      vyzuLikesCount: Math.max(0, base.vyzuLikesCount + (wasLiked ? -1 : 1))
+    });
+    try {
+      const result = wasLiked
+        ? await unlikeExternalItem(source, externalId)
+        : await likeExternalItem(source, externalId);
+      applyInteraction({ ...base, likedByMe: result.likedByMe, vyzuLikesCount: result.vyzuLikesCount });
+    } catch (error) {
+      applyInteraction(base);
+      onNotice(error instanceof Error ? error.message : "Could not update your like.");
+    }
+  }, [applyInteraction, authenticated, onNotice, onSignIn]);
+
+  const toggleExternalSave = useCallback(async (
+    source: ExternalSheetSource,
+    externalId: string,
+    meta?: { title?: string | null; url?: string | null; thumbnailUrl?: string | null }
+  ) => {
+    if (!authenticated) {
+      onSignIn();
+      return;
+    }
+    const current = interactionsRef.current[externalId];
+    const wasSaved = current?.bookmarkedByMe ?? false;
+    const base: ExternalInteractionSummary = current ?? {
+      source: source === "peertube" ? "PEERTUBE" : "BLUESKY",
+      externalId,
+      vyzuLikesCount: 0,
+      likedByMe: false,
+      bookmarkedByMe: false,
+      commentsCount: 0
+    };
+    applyInteraction({ ...base, bookmarkedByMe: !wasSaved });
+    try {
+      const result = wasSaved
+        ? await unbookmarkExternalItem(source, externalId)
+        : await bookmarkExternalItem(source, externalId, meta);
+      applyInteraction({ ...base, bookmarkedByMe: result.bookmarkedByMe });
+    } catch (error) {
+      applyInteraction(base);
+      onNotice(error instanceof Error ? error.message : "Could not update your bookmark.");
+    }
+  }, [applyInteraction, authenticated, onNotice, onSignIn]);
+
+  const openComments = useCallback((target: CommentTarget) => {
+    if (!authenticated) {
+      onSignIn();
+      return;
+    }
+    setCommentTarget(target);
+  }, [authenticated, onSignIn]);
+
+  const openBlueskyComments = useCallback((item: BlueskyFeedItem) => {
+    openComments({
+      source: "bluesky",
+      externalId: item.id,
+      origin: { kind: "bluesky", uri: item.uri },
+      title: `@${item.author.handle} · Bluesky`
+    });
+  }, [openComments]);
+
+  const openPeerTubeComments = useCallback((item: ReelItem) => {
+    if (!item.instance || !item.videoId) {
+      onNotice("Comments aren’t available for this video.");
+      return;
+    }
+    openComments({
+      source: "peertube",
+      externalId: item.id,
+      origin: { kind: "peertube", instance: item.instance, videoId: item.videoId },
+      title: item.title ?? item.caption ?? "PeerTube video"
+    });
+  }, [onNotice, openComments]);
+
+  const handleExternalCommentCount = useCallback((externalId: string, counts: { total: number; vyzu: number }) => {
+    const current = interactionsRef.current[externalId];
+    if (!current || current.commentsCount === counts.vyzu) return;
+    applyInteraction({ ...current, commentsCount: counts.vyzu });
+  }, [applyInteraction]);
+
+  const toggleBlueskyLike = useCallback((item: BlueskyFeedItem) => {
+    void toggleExternalLike("bluesky", item.id);
+  }, [toggleExternalLike]);
+
+  const toggleBlueskySave = useCallback((item: BlueskyFeedItem) => {
+    void toggleExternalSave("bluesky", item.id, {
+      title: item.author.displayName,
+      url: item.url,
+      thumbnailUrl: item.thumbnailUrl
+    });
+  }, [toggleExternalSave]);
 
   const reportingBlueskyRef = useRef<string | null>(null);
 
@@ -394,6 +524,22 @@ export function HomeScreen({
     }
   };
 
+  const blueskyInteractions = useMemo(() => {
+    const map: Record<string, BlueskyCardInteraction> = {};
+    for (const item of blueskyItems) {
+      const summary = externalInteractions[item.id];
+      map[item.id] = summary
+        ? {
+            vyzuLikesCount: summary.vyzuLikesCount,
+            likedByMe: summary.likedByMe,
+            bookmarkedByMe: summary.bookmarkedByMe,
+            vyzuCommentsCount: summary.commentsCount
+          }
+        : EMPTY_INTERACTION;
+    }
+    return map;
+  }, [blueskyItems, externalInteractions]);
+
   const renderEntry = useCallback(({ item, index }: ListRenderItemInfo<HomeFeedEntry>) => {
     if (item.kind === "bluesky") {
       return (
@@ -401,17 +547,40 @@ export function HomeScreen({
           item={item.post}
           index={index}
           fontSize={prefs.fontSize}
-          canOpenExternal={canOpenExternal}
           reporting={reportingBlueskyId === item.post.id}
-          onOpen={openBlueskyPost}
+          interaction={blueskyInteractions[item.post.id] ?? EMPTY_INTERACTION}
+          onToggleLike={toggleBlueskyLike}
+          onToggleSave={toggleBlueskySave}
+          onOpenComments={openBlueskyComments}
           onReport={reportBlueskyItem}
         />
       );
     }
-    return <PostCard post={item.post} index={index} authenticated={authenticated} onComment={onComment} onNotice={onNotice} />;
-  }, [authenticated, onComment, onNotice, prefs.fontSize, canOpenExternal, reportingBlueskyId, openBlueskyPost, reportBlueskyItem]);
+    return (
+      <PostCard
+        post={item.post}
+        index={index}
+        authenticated={authenticated}
+        onComment={onComment}
+        onSignIn={onSignIn}
+        onNotice={onNotice}
+      />
+    );
+  }, [
+    authenticated,
+    blueskyInteractions,
+    onComment,
+    onNotice,
+    onSignIn,
+    openBlueskyComments,
+    prefs.fontSize,
+    reportBlueskyItem,
+    reportingBlueskyId,
+    toggleBlueskyLike,
+    toggleBlueskySave
+  ]);
 
-  const basePosts = useMemo(() => (posts.length ? posts : authenticated ? [] : demoPosts), [posts, authenticated]);
+  const basePosts = useMemo(() => (authenticated ? posts : []), [posts, authenticated]);
   const displayPosts = useMemo(
     () => (feedFilter === "topics" ? basePosts.filter((post) => /#\w+/.test(post.caption ?? "")) : basePosts),
     [basePosts, feedFilter]
@@ -480,7 +649,7 @@ export function HomeScreen({
             }}
             style={styles.iconButton}
           ><Ionicons name={searchOpen ? "close-outline" : "search-outline"} size={19} color={colors.text} /></Pressable>
-          <Pressable onPress={onInbox} style={styles.iconButton}><Ionicons name="paper-plane-outline" size={19} color={colors.text} /><View style={styles.notificationDot} /></Pressable>
+          <Pressable onPress={onInbox} style={styles.iconButton} accessibilityLabel="Open Inbox"><Ionicons name="paper-plane-outline" size={19} color={colors.text} /></Pressable>
           <Pressable onPress={onOpenSettings} style={styles.iconButton} accessibilityLabel="Open Comfort & Privacy settings"><Ionicons name="options-outline" size={19} color={colors.text} /></Pressable>
         </View>
       </View>
@@ -502,21 +671,17 @@ export function HomeScreen({
         </View>
       ) : null}
       {!authenticated ? (
-        <Pressable onPress={onSignIn} style={styles.previewBanner} accessibilityRole="button" accessibilityLabel="Preview mode. Sign in to verify age and unlock live PeerTube videos">
+        <Pressable onPress={onSignIn} style={styles.previewBanner} accessibilityRole="button" accessibilityLabel="Sign in to see your live feed and unlock PeerTube and Bluesky">
           <LinearGradient colors={["rgba(124,58,237,0.18)", "rgba(6,182,212,0.09)"]} style={StyleSheet.absoluteFill} />
           <Ionicons name="sparkles" size={16} color={colors.violetLight} />
-          <Text style={styles.previewBannerText}>Preview mode · Sign in to verify age &amp; unlock live PeerTube videos</Text>
+          <Text style={styles.previewBannerText}>You’re browsing signed out · Sign in to see your live feed and interact</Text>
           <View style={styles.previewSignIn}><Text style={styles.previewSignInText}>Sign in</Text></View>
         </Pressable>
       ) : null}
-      <View style={styles.storySection}>
-        <SectionHeading title="Your circle" action="See all" onAction={() => onNotice("Your full story archive is coming soon.")} />
-        <StoryRail onStory={(name) => onNotice(`${name}’s story preview is coming soon.`)} />
-      </View>
       <View style={styles.composerRow}>
         <Avatar initials={user?.displayName?.slice(0, 1) ?? "Y"} colors={["#7C3AED", "#06B6D4"]} size={42} />
-        <Pressable onPress={onCreate} style={styles.composerInput}><Text style={styles.composerPlaceholder}>What’s on your mind?</Text><Ionicons name="image-outline" size={19} color={colors.green} /></Pressable>
-        <Pressable onPress={onCreate} style={styles.composerPlus}><Ionicons name="add" size={22} color="#FFFFFF" /></Pressable>
+        <Pressable onPress={authenticated ? onCreate : onSignIn} style={styles.composerInput}><Text style={styles.composerPlaceholder}>{authenticated ? "What’s on your mind?" : "Sign in to share a post"}</Text><Ionicons name="image-outline" size={19} color={colors.green} /></Pressable>
+        <Pressable onPress={authenticated ? onCreate : onSignIn} style={styles.composerPlus} accessibilityLabel="Create a post"><Ionicons name="add" size={22} color="#FFFFFF" /></Pressable>
       </View>
       <View style={styles.feedFilterRow}>
         {([
@@ -554,47 +719,91 @@ export function HomeScreen({
             <Text style={styles.peerTubeCount}>{peerTubeItems.length}</Text>
           </View>
           <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={styles.peerTubeRail}>
-            {peerTubeItems.map((item) => (
-              <View key={item.id} style={styles.peerTubeCard}>
-                <View style={styles.peerTubeMedia}>
-                  <PeerTubePlayer
-                    item={item}
-                    variant="card"
-                    playing={playingPeerId === item.id}
-                    onPlay={() => handlePeerTubeTap(item)}
-                    onStop={() => setPlayingPeerId((current) => (current === item.id ? null : current))}
-                  />
-                </View>
-                <View style={styles.peerTubeCardActions}>
-                  <Text numberOfLines={2} style={styles.peerTubeSnippet}>
-                    {item.descriptionSnippet ?? item.description ?? "Tap Play to watch inside Vyzu."}
-                  </Text>
-                  <View style={styles.peerTubeActionRow}>
-                    <Pressable
-                      onPress={() => { void reportPeerTubeItem(item); }}
-                      disabled={reportingPeerId === item.id}
-                      style={styles.peerTubeReport}
-                      accessibilityLabel="Report PeerTube video"
-                    >
-                      <Ionicons name="flag-outline" size={12} color={colors.textMuted} />
-                      <Text style={styles.peerTubeReportText}>{reportingPeerId === item.id ? "Reporting…" : "Report"}</Text>
-                    </Pressable>
-                    {item.watchUrl ? (
+            {peerTubeItems.map((item) => {
+              const summary = externalInteractions[item.id];
+              const liked = summary?.likedByMe ?? false;
+              const saved = summary?.bookmarkedByMe ?? false;
+              const likeCount = (item.likes ?? 0) + (summary?.vyzuLikesCount ?? 0);
+              const commentCount = summary?.commentsCount ?? 0;
+              return (
+                <View key={item.id} style={styles.peerTubeCard}>
+                  <View style={styles.peerTubeMedia}>
+                    <PeerTubePlayer
+                      item={item}
+                      variant="card"
+                      playing={playingPeerId === item.id}
+                      onPlay={() => handlePeerTubeTap(item)}
+                      onStop={() => setPlayingPeerId((current) => (current === item.id ? null : current))}
+                    />
+                  </View>
+                  <View style={styles.peerTubeCardActions}>
+                    <Text numberOfLines={2} style={styles.peerTubeSnippet}>
+                      {item.title ?? item.descriptionSnippet ?? item.description ?? "Tap Play to watch inside Vyzu."}
+                    </Text>
+                    <View style={styles.peerTubeEngagement}>
                       <Pressable
-                        onPress={() => openPeerTubeSource(item)}
-                        style={styles.peerTubeSource}
+                        onPress={() => { void toggleExternalLike("peertube", item.id); }}
+                        style={styles.peerTubeEngageButton}
                         hitSlop={6}
-                        accessibilityRole="link"
-                        accessibilityLabel="Open PeerTube source for license attribution"
+                        accessibilityRole="button"
+                        accessibilityLabel={`${liked ? "Unlike" : "Like"} this video. ${likeCount} likes`}
                       >
-                        <Ionicons name="open-outline" size={11} color={colors.textQuiet} />
-                        <Text style={styles.peerTubeSourceText}>Source</Text>
+                        <Ionicons name={liked ? "heart" : "heart-outline"} size={14} color={liked ? colors.rose : colors.textMuted} />
+                        <Text style={[styles.peerTubeEngageText, liked && { color: colors.rose }]}>{likeCount}</Text>
                       </Pressable>
-                    ) : null}
+                      <Pressable
+                        onPress={() => openPeerTubeComments(item)}
+                        style={styles.peerTubeEngageButton}
+                        hitSlop={6}
+                        accessibilityRole="button"
+                        accessibilityLabel={`Comments. ${commentCount} Vyzu comments`}
+                      >
+                        <Ionicons name="chatbubble-outline" size={13} color={colors.textMuted} />
+                        <Text style={styles.peerTubeEngageText}>{commentCount}</Text>
+                      </Pressable>
+                      <Pressable
+                        onPress={() => {
+                          void toggleExternalSave("peertube", item.id, {
+                            title: item.title ?? item.caption ?? null,
+                            url: item.watchUrl ?? null,
+                            thumbnailUrl: item.thumbnailUrl ?? null
+                          });
+                        }}
+                        style={styles.peerTubeEngageButton}
+                        hitSlop={6}
+                        accessibilityRole="button"
+                        accessibilityLabel={saved ? "Remove bookmark" : "Bookmark this video"}
+                      >
+                        <Ionicons name={saved ? "bookmark" : "bookmark-outline"} size={14} color={saved ? colors.violetLight : colors.textMuted} />
+                      </Pressable>
+                    </View>
+                    <View style={styles.peerTubeActionRow}>
+                      <Pressable
+                        onPress={() => { void reportPeerTubeItem(item); }}
+                        disabled={reportingPeerId === item.id}
+                        style={styles.peerTubeReport}
+                        accessibilityLabel="Report PeerTube video"
+                      >
+                        <Ionicons name="flag-outline" size={12} color={colors.textMuted} />
+                        <Text style={styles.peerTubeReportText}>{reportingPeerId === item.id ? "Reporting…" : "Report"}</Text>
+                      </Pressable>
+                      {item.watchUrl ? (
+                        <Pressable
+                          onPress={() => openPeerTubeSource(item)}
+                          style={styles.peerTubeSource}
+                          hitSlop={6}
+                          accessibilityRole="link"
+                          accessibilityLabel="Source: open PeerTube page for license attribution"
+                        >
+                          <Text style={styles.peerTubeSourceText}>Source</Text>
+                          <Ionicons name="open-outline" size={10} color={colors.textQuiet} />
+                        </Pressable>
+                      ) : null}
+                    </View>
                   </View>
                 </View>
-              </View>
-            ))}
+              );
+            })}
           </ScrollView>
         </View>
       ) : null}
@@ -610,7 +819,10 @@ export function HomeScreen({
         <View style={styles.emptyFeed}><Ionicons name="pricetags-outline" size={25} color={colors.violetLight} /><Text style={styles.emptyFeedTitle}>No topic posts yet</Text><Text style={styles.emptyFeedCopy}>Add a #topic to your next post and it will show up here.</Text></View>
       ) : null}
       {authenticated && !displayPosts.length && !displayBluesky.length && !normalizedQuery && feedFilter !== "topics" ? (
-        <View style={styles.emptyFeed}><Ionicons name="leaf-outline" size={25} color={colors.violetLight} /><Text style={styles.emptyFeedTitle}>Room for your next moment</Text><Text style={styles.emptyFeedCopy}>Follow people you love, or share your first post.</Text><Pressable onPress={onCreate} style={styles.emptyFeedAction}><Text style={styles.emptyFeedActionText}>Create a post</Text><Ionicons name="arrow-forward" size={13} color={colors.violetLight} /></Pressable></View>
+        <View style={styles.emptyFeed}><Ionicons name="leaf-outline" size={25} color={colors.violetLight} /><Text style={styles.emptyFeedTitle}>No posts yet</Text><Text style={styles.emptyFeedCopy}>Explore live feeds or create your first post — follow people to fill this up.</Text><Pressable onPress={onCreate} style={styles.emptyFeedAction}><Text style={styles.emptyFeedActionText}>Create a post</Text><Ionicons name="arrow-forward" size={13} color={colors.violetLight} /></Pressable></View>
+      ) : null}
+      {!authenticated && !normalizedQuery ? (
+        <View style={styles.emptyFeed}><Ionicons name="lock-closed-outline" size={25} color={colors.violetLight} /><Text style={styles.emptyFeedTitle}>Sign in to see your feed</Text><Text style={styles.emptyFeedCopy}>Live posts from people you follow, plus safely filtered PeerTube and Bluesky picks.</Text><Pressable onPress={onSignIn} style={styles.emptyFeedAction}><Text style={styles.emptyFeedActionText}>Sign in</Text><Ionicons name="arrow-forward" size={13} color={colors.violetLight} /></Pressable></View>
       ) : null}
       <GlassCard style={styles.memoryCard}>
         <LinearGradient colors={["rgba(6,182,212,0.13)", "rgba(124,58,237,0.14)"]} style={StyleSheet.absoluteFill} />
@@ -621,6 +833,20 @@ export function HomeScreen({
       <View style={{ height: 24 }} />
     </View>
   );
+
+  const commentSheetProps: ExternalCommentsSheetProps | null = commentTarget
+    ? {
+        visible: true,
+        onClose: () => setCommentTarget(null),
+        source: commentTarget.source,
+        externalId: commentTarget.externalId,
+        origin: commentTarget.origin,
+        title: commentTarget.title,
+        authenticated,
+        onSignIn,
+        onCountChange: (counts) => handleExternalCommentCount(commentTarget.externalId, counts)
+      }
+    : null;
 
   return (
     <>
@@ -652,6 +878,11 @@ export function HomeScreen({
       onClose={closeAgeGate}
       onVerified={handleAgeVerified}
     />
+    {commentSheetProps ? (
+      <Suspense fallback={null}>
+        <ExternalCommentsSheet {...commentSheetProps} />
+      </Suspense>
+    ) : null}
     </>
   );
 }
@@ -665,19 +896,10 @@ const styles = StyleSheet.create({
   iconButton: { width: 40, height: 40, borderRadius: 14, alignItems: "center", justifyContent: "center", backgroundColor: colors.surface, borderColor: colors.border, borderWidth: 1 },
   searchField: { minHeight: 44, flexDirection: "row", alignItems: "center", gap: 9, paddingHorizontal: 13, borderRadius: 14, backgroundColor: colors.surface, borderWidth: 1, borderColor: colors.borderStrong },
   searchInput: { flex: 1, color: colors.text, fontSize: 12, paddingVertical: 9, outlineWidth: 0 },
-  notificationDot: { position: "absolute", right: 9, top: 8, width: 7, height: 7, borderRadius: 4, backgroundColor: colors.rose, borderColor: colors.background, borderWidth: 1 },
   previewBanner: { minHeight: 44, overflow: "hidden", borderWidth: 1, borderColor: "rgba(124,58,237,0.28)", borderRadius: 13, paddingHorizontal: 12, flexDirection: "row", alignItems: "center", gap: 8 },
   previewBannerText: { flex: 1, color: colors.text, fontSize: 11, lineHeight: 15, fontWeight: "600" },
   previewSignIn: { paddingHorizontal: 10, paddingVertical: 6, borderRadius: 99, backgroundColor: colors.violet },
   previewSignInText: { color: "#FFFFFF", fontSize: 9.5, fontWeight: "800" },
-  storySection: { gap: 0 },
-  storyCard: { paddingVertical: 6, borderRadius: radius.md },
-  storyRail: { paddingHorizontal: 12, gap: 15 },
-  storyItem: { width: 62, alignItems: "center", gap: 5 },
-  storyRing: { width: 58, height: 58, borderRadius: 30, borderWidth: 2, alignItems: "center", justifyContent: "center" },
-  storyRingOwn: { borderColor: colors.borderStrong },
-  storyAdd: { position: "absolute", right: -1, bottom: 0, width: 19, height: 19, borderRadius: 10, borderWidth: 2, borderColor: colors.surface, backgroundColor: colors.violet, alignItems: "center", justifyContent: "center" },
-  storyName: { width: 66, color: colors.textMuted, fontSize: 9, textAlign: "center" },
   composerRow: { flexDirection: "row", alignItems: "center", gap: 10 },
   composerInput: { flex: 1, height: 46, borderRadius: 15, backgroundColor: colors.surface, borderWidth: 1, borderColor: colors.border, paddingHorizontal: 14, flexDirection: "row", justifyContent: "space-between", alignItems: "center" },
   composerPlaceholder: { color: colors.textQuiet, fontSize: 12 },
@@ -698,35 +920,19 @@ const styles = StyleSheet.create({
   authorHandle: { color: colors.textQuiet, fontSize: 10, marginLeft: 2 },
   postMeta: { color: colors.textQuiet, fontSize: 10, marginTop: 0 },
   postCaption: { color: colors.text, fontSize: 14, lineHeight: 21, marginTop: 9, marginBottom: 10, opacity: 0.92 },
-  postArtwork: { overflow: "hidden", height: 188, borderRadius: 16, padding: 16, justifyContent: "space-between" },
-  artHalo: { position: "absolute", width: 210, height: 210, borderRadius: 110, backgroundColor: "rgba(255,255,255,0.08)", right: -42, top: -32 },
-  artShapeLarge: { position: "absolute", width: 115, height: 165, borderRadius: 80, backgroundColor: "rgba(255,255,255,0.12)", right: 50, top: 32, transform: [{ rotate: "34deg" }] },
-  artShapeSmall: { position: "absolute", width: 64, height: 120, borderRadius: 42, backgroundColor: "rgba(6,182,212,0.28)", right: 102, top: 70, transform: [{ rotate: "-35deg" }] },
-  artworkTop: { flexDirection: "row", justifyContent: "space-between", alignItems: "center" },
-  artworkLabel: { color: "rgba(255,255,255,0.77)", fontSize: 8, fontWeight: "700", letterSpacing: 1.4 },
-  artworkHeadline: { color: "#FFFFFF", fontSize: 32, lineHeight: 34, fontWeight: "800", letterSpacing: -1.2, textShadowColor: "rgba(0,0,0,0.22)", textShadowRadius: 8 },
-  artworkBottom: { flexDirection: "row", justifyContent: "space-between", alignItems: "center" },
-  artworkTag: { color: "rgba(255,255,255,0.84)", fontSize: 8, letterSpacing: 1.3, fontWeight: "700" },
-  artworkSignature: { color: "rgba(255,255,255,0.85)", fontSize: 12, fontWeight: "800" },
   reactionSummary: { flexDirection: "row", alignItems: "center", marginTop: 11 },
-  reactionFaces: { flexDirection: "row", marginRight: 7 },
-  reactionEmoji: { fontSize: 12, backgroundColor: colors.surfaceElevated, width: 19, height: 19, borderRadius: 10, textAlign: "center", overflow: "hidden", borderWidth: 1, borderColor: colors.surface },
   summaryText: { color: colors.textQuiet, fontSize: 10 },
   summaryStrong: { color: colors.textMuted, fontWeight: "700" },
   postActions: { flexDirection: "row", alignItems: "center", borderTopWidth: 1, borderBottomWidth: 1, borderColor: colors.border, marginTop: 11, paddingVertical: 9 },
   postAction: { flexDirection: "row", alignItems: "center", justifyContent: "center", gap: 6, flex: 1, paddingVertical: 4 },
   actionText: { color: colors.textMuted, fontSize: 10, fontWeight: "600" },
-  saveAction: { width: 34, alignItems: "flex-end", paddingVertical: 3 },
-  quickReactions: { flexDirection: "row", justifyContent: "space-between", paddingTop: 9 },
-  quickReaction: { width: 37, height: 30, alignItems: "center", justifyContent: "center", borderRadius: 12, backgroundColor: "rgba(255,255,255,0.035)" },
-  quickReactionText: { fontSize: 15 },
   memoryCard: { flexDirection: "row", alignItems: "center", gap: 12, padding: 14, overflow: "hidden" },
   memoryIcon: { width: 38, height: 38, borderRadius: 13, backgroundColor: "rgba(6,182,212,0.11)", alignItems: "center", justifyContent: "center" },
   memoryTitle: { color: colors.text, fontWeight: "700", fontSize: 12 },
   memoryCopy: { color: colors.textMuted, fontSize: 10, marginTop: 4, lineHeight: 14 },
   emptyFeed: { alignItems: "center", justifyContent: "center", padding: 28, borderRadius: radius.lg, borderWidth: 1, borderColor: colors.border, backgroundColor: colors.surface, gap: 8 },
   emptyFeedTitle: { color: colors.text, fontSize: 13, fontWeight: "700", marginTop: 5 },
-  emptyFeedCopy: { color: colors.textMuted, fontSize: 10, textAlign: "center" },
+  emptyFeedCopy: { color: colors.textMuted, fontSize: 10, textAlign: "center", lineHeight: 15 },
   emptyFeedAction: { flexDirection: "row", alignItems: "center", gap: 6, marginTop: 5 },
   emptyFeedActionText: { color: colors.violetLight, fontSize: 10, fontWeight: "700" },
   peerTubeSection: { gap: 9 },
@@ -739,10 +945,13 @@ const styles = StyleSheet.create({
   peerTubeCard: { width: 264, borderRadius: radius.lg, overflow: "hidden", backgroundColor: colors.surface, borderWidth: 1, borderColor: colors.border },
   peerTubeMedia: { width: "100%", aspectRatio: 16 / 9, overflow: "hidden", backgroundColor: "#120B20" },
   peerTubeCardActions: { padding: 10, gap: 7 },
-  peerTubeSnippet: { color: colors.textMuted, fontSize: 9.5, lineHeight: 14 },
+  peerTubeSnippet: { color: colors.textMuted, fontSize: 10, lineHeight: 14, fontWeight: "600" },
+  peerTubeEngagement: { flexDirection: "row", alignItems: "center", gap: 14, borderTopWidth: 1, borderColor: colors.border, paddingTop: 7 },
+  peerTubeEngageButton: { flexDirection: "row", alignItems: "center", gap: 4, paddingVertical: 2 },
+  peerTubeEngageText: { color: colors.textMuted, fontSize: 10, fontWeight: "600" },
   peerTubeActionRow: { flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 8 },
   peerTubeReport: { flexDirection: "row", alignItems: "center", gap: 4, paddingVertical: 3, paddingHorizontal: 6, borderRadius: 8, backgroundColor: "rgba(255,255,255,0.04)" },
   peerTubeReportText: { color: colors.textMuted, fontSize: 9, fontWeight: "700" },
   peerTubeSource: { flexDirection: "row", alignItems: "center", gap: 3, paddingVertical: 3, paddingHorizontal: 4 },
-  peerTubeSourceText: { color: colors.textQuiet, fontSize: 9, fontWeight: "700" }
+  peerTubeSourceText: { color: colors.textQuiet, fontSize: 8.5, fontWeight: "700" }
 });

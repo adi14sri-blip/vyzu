@@ -120,6 +120,23 @@ export function getBlueskySafeHandles(): string[] {
   return parsed.length ? parsed : [...DEFAULT_BLUESKY_SAFE_HANDLES];
 }
 
+export function parseBlueskyPostUri(raw: unknown): { uri: string; did: string; rkey: string; externalId: string } | null {
+  if (typeof raw !== "string") return null;
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.length > 500) return null;
+  const match = POST_URI_PATTERN.exec(trimmed);
+  if (!match) return null;
+  const did = (match[1] ?? "").toLowerCase();
+  const rkey = match[2] ?? "";
+  if (!did || !rkey) return null;
+  return {
+    uri: `at://${did}/app.bsky.feed.post/${rkey}`,
+    did,
+    rkey,
+    externalId: `bluesky:${did}:${rkey}`
+  };
+}
+
 export interface BlueskyFeedImage {
   url: string;
   alt: string;

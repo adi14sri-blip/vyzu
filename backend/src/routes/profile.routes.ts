@@ -106,6 +106,24 @@ profileRouter.post("/verify-age", verifyAgeLimiter, async (request, response) =>
 });
 
 /**
+ * GET /v1/profile/stats — real, live counters for the account owner's profile.
+ * Nothing is fabricated: zeros are returned when the account has no activity.
+ */
+profileRouter.get("/stats", async (request, response) => {
+  const user = getAuthenticatedUser(request);
+  const [posts, reels, followers, following, reactionsReceived, commentsReceived, commentsWritten] = await Promise.all([
+    prisma.post.count({ where: { authorId: user.id, deletedAt: null, publishedAt: { not: null }, kind: { not: "VIDEO" } } }),
+    prisma.post.count({ where: { authorId: user.id, deletedAt: null, publishedAt: { not: null }, kind: "VIDEO" } }),
+    prisma.follow.count({ where: { followingId: user.id, status: "ACCEPTED" } }),
+    prisma.follow.count({ where: { followerId: user.id, status: "ACCEPTED" } }),
+    prisma.postReaction.count({ where: { post: { authorId: user.id, deletedAt: null } } }),
+    prisma.comment.count({ where: { post: { authorId: user.id, deletedAt: null }, deletedAt: null } }),
+    prisma.comment.count({ where: { authorId: user.id, deletedAt: null } })
+  ]);
+  response.json({ posts, reels, followers, following, reactionsReceived, commentsReceived, commentsWritten });
+});
+
+/**
  * POST /v1/profile/sync-identity
  * Reconciles the caller's number (promoting an expired 24h SN) and returns the
  * authoritative identity snapshot used to refresh the encrypted local vault.

@@ -15,7 +15,6 @@ import {
 import { Ionicons } from "@expo/vector-icons";
 import { io, type Socket } from "socket.io-client";
 import { AppButton, Avatar, GlassSurface, SectionHeading } from "../components/Primitives";
-import { demoConversations } from "./demo-data";
 import { ProfileStudio } from "./ProfileStudio";
 import {
   acceptConversationRequest,
@@ -1299,18 +1298,14 @@ export function InboxProfileScreen({
                   </View>
                   <Text numberOfLines={1} style={styles.noteName}>{note.user.displayName.split(" ")[0]}</Text>
                 </Pressable>
-              )) : demoConversations.map((person, index) => (
-                <Pressable
-                  key={person.handle}
-                  onPress={() => onNotice(`${person.name}’s note: ${index === 0 ? "making something new ✨" : "slow morning kind of day ☁️"}`)}
-                  style={styles.noteItem}
-                >
-                  <View style={[styles.noteBubble, { backgroundColor: index === 0 ? "#27204A" : "#16313B" }]}>
-                    <Text style={styles.noteEmoji}>{["✨", "🌿", "☁️"][index]}</Text>
+              )) : (
+                <View style={styles.noteItem}>
+                  <View style={[styles.noteBubble, styles.noteBubbleReal]}>
+                    <Ionicons name="sparkles-outline" size={16} color={colors.textQuiet} />
                   </View>
-                  <Text numberOfLines={1} style={styles.noteName}>{person.name.split(" ")[0]}</Text>
-                </Pressable>
-              ))}
+                  <Text numberOfLines={1} style={styles.noteName}>No notes yet</Text>
+                </View>
+              )}
             </ScrollView>
             {authenticated ? (
               <View style={styles.noteComposer}>
@@ -1377,38 +1372,15 @@ export function InboxProfileScreen({
         ) : null}
 
         {!authenticated ? (
-          <GlassSurface intensity={16} style={styles.demoChats}>
-            {demoConversations.map((item) => (
-              <Pressable
-                key={item.handle}
-                onPress={() => openConversation({
-                  id: item.handle,
-                  title: item.name,
-                  kind: item.handle.includes("people") ? "GROUP" : "DIRECT",
-                  source: "vyzu",
-                  members: [],
-                  messages: [{ id: `${item.handle}-demo`, senderId: "demo", body: item.message, createdAt: new Date().toISOString(), kind: "TEXT" }]
-                })}
-                style={({ pressed }) => [styles.conversationRow, pressed && styles.conversationRowPressed]}
-              >
-                <View>
-                  <SourceAvatar title={item.name} source="vyzu" size={50} />
-                </View>
-                <View style={styles.conversationCopy}>
-                  <View style={styles.conversationTitleRow}>
-                    <Text numberOfLines={1} style={styles.conversationName}>{item.name}</Text>
-                    <Text style={styles.conversationTime}>{item.time}</Text>
-                  </View>
-                  <View style={styles.conversationPreviewRow}>
-                    <Text numberOfLines={1} style={[styles.conversationMessage, item.unread && styles.conversationUnread]}>{item.message}</Text>
-                    {item.unread ? <View style={styles.unreadBadge}><Text style={styles.unreadBadgeText}>1</Text></View> : null}
-                  </View>
-                </View>
-              </Pressable>
-            ))}
+          <GlassSurface intensity={16} style={styles.conversationList}>
+            <View style={styles.emptyInbox}>
+              <Ionicons name="chatbubbles-outline" size={27} color={colors.violetLight} />
+              <Text style={styles.emptyTitle}>No conversations yet</Text>
+              <Text style={styles.emptyCopy}>Sign in to see your real conversations, or invite a friend to start chatting.</Text>
+            </View>
           </GlassSurface>
         ) : (
-          <GlassSurface intensity={16} style={styles.demoChats}>
+          <GlassSurface intensity={16} style={styles.conversationList}>
             {loading && !conversations.length ? (
               <Text style={styles.loadingText}>Finding your conversations…</Text>
             ) : filteredConversations.length ? filteredConversations.map((conversation) => {
@@ -1965,7 +1937,7 @@ const styles = StyleSheet.create({
   filterCountText: { color: colors.textMuted, fontSize: 8, fontWeight: "800" },
   inboxSearch: { flexDirection: "row", alignItems: "center", gap: 9, height: 42, borderRadius: 13, borderWidth: 1, borderColor: colors.border, backgroundColor: colors.surface, paddingHorizontal: 12, marginBottom: 10 },
   inboxSearchInput: { flex: 1, color: colors.text, fontSize: 11, paddingVertical: 0 },
-  demoChats: { borderRadius: 19, overflow: "hidden" },
+  conversationList: { borderRadius: 19, overflow: "hidden" },
   conversationRow: { flexDirection: "row", alignItems: "center", paddingHorizontal: 13, paddingVertical: 11, gap: 12, borderBottomWidth: 1, borderColor: colors.border },
   conversationRowPressed: { backgroundColor: "rgba(124,58,237,0.10)" },
   conversationRowActive: { backgroundColor: "rgba(124,58,237,0.12)" },

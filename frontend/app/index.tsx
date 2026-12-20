@@ -33,15 +33,17 @@ import { firebaseAuth, reload as reloadFirebaseUser, signOut as signOutFirebaseU
 import {
   ApiError,
   clearTokens,
+  createComment,
   fetchFeed,
   fetchMe,
+  fetchReelComments,
   isOfflineError,
   restoreTokens,
   storeTokens,
-  createComment,
   syncIdentity,
   subscribeSlowRequests,
   type FeedPost,
+  type ReelComment,
   type UserProfile
 } from "../src/services/api";
 import { bindVaultFirebaseUid, readActiveVault, type StoredIdentity } from "../src/services/local-vault";
@@ -90,6 +92,8 @@ export default function AppIndex() {
   const [commentPost, setCommentPost] = useState<FeedPost | null>(null);
   const [commentDraft, setCommentDraft] = useState("");
   const [commentBusy, setCommentBusy] = useState(false);
+  const [commentItems, setCommentItems] = useState<ReelComment[]>([]);
+  const [commentsLoading, setCommentsLoading] = useState(false);
   const [notice, setNotice] = useState("");
   const [celebrating, setCelebrating] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
@@ -291,18 +295,43 @@ export default function AppIndex() {
     setNotice("You’ve signed out. See you soon.");
   };
 
+  const openPostComments = useCallback((post: FeedPost) => {
+    setCommentPost(post);
+    setCommentDraft("");
+    setCommentItems([]);
+    setCommentsLoading(true);
+    void fetchReelComments(post.id)
+      .then(({ items }) => setCommentItems(items))
+      .catch((error: unknown) => {
+        setCommentItems([]);
+        setNotice(error instanceof Error ? error.message : "Could not load comments.");
+      })
+      .finally(() => setCommentsLoading(false));
+  }, []);
+
   const addComment = async () => {
-    if (!commentPost || !commentDraft.trim()) return;
-    if (!authenticated || commentPost.id.startsWith("demo-")) {
-      setNotice("Sign in to leave a real comment.");
+    const target = commentPost;
+    const body = commentDraft.trim();
+    if (!target || !body) return;
+    if (!authenticated) {
+      setNotice("Sign in to leave a comment.");
       return;
     }
     setCommentBusy(true);
     try {
-      await createComment(commentPost.id, commentDraft.trim());
+      const result = await createComment(target.id, body) as { comment?: ReelComment };
+      const created = result.comment;
+      if (created) {
+        setCommentItems((current) => (current.some((item) => item.id === created.id) ? current : [...current, created]));
+      } else {
+        const refreshed = await fetchReelComments(target.id).catch(() => null);
+        if (refreshed) setCommentItems(refreshed.items);
+      }
       setCommentDraft("");
-      setCommentPost(null);
       setNotice("Your reply is in the conversation.");
+      setPosts((current) => current.map((post) => post.id === target.id
+        ? { ...post, _count: { reactions: post._count?.reactions ?? 0, comments: (post._count?.comments ?? 0) + 1, reposts: post._count?.reposts ?? 0 } }
+        : post));
       refreshFeed();
     } catch (error) {
       setNotice(error instanceof Error ? error.message : "Could not send your comment.");
@@ -370,9 +399,9 @@ export default function AppIndex() {
         ) : null}
         <View style={styles.mobileMain}>
           <View style={styles.screen}>
-            {tab === "Home" ? <HomeScreen user={user} authenticated={authenticated} posts={posts} refreshing={feedLoading} onRefresh={refreshFeed} onComment={setCommentPost} onNotice={notify} onCreate={() => setCreateVisible(true)} onInbox={() => setTab("Inbox")} onOpenSettings={() => setSettingsOpen(true)} onSignIn={() => setPhase("auth")} onUserUpdate={setUser} /> : null}
+            {tab === "Home" ? <HomeScreen user={user} authenticated={authenticated} posts={posts} refreshing={feedLoading} onRefresh={refreshFeed} onComment={openPostComments} onNotice={notify} onCreate={() => setCreateVisible(true)} onInbox={() => setTab("Inbox")} onOpenSettings={() => setSettingsOpen(true)} onSignIn={() => setPhase("auth")} onUserUpdate={setUser} /> : null}
             {tab === "Reels" ? <ReelsScreen onNotice={notify} authenticated={authenticated} user={user} onSignIn={() => setPhase("auth")} onCreateReel={() => { setCreateMode("Reel"); setCreateVisible(true); }} onReelsCountChange={setReelCount} onOpenSettings={() => setSettingsOpen(true)} onUserUpdate={setUser} /> : null}
-            {tab === "Hub" ? <HubScreen onNotice={notify} /> : null}
+            {tab === "Hub" ? <HubScreen authenticated={authenticated} onSignIn={() => setPhase("auth")} onNotice={notify} /> : null}
             {tab === "Inbox" ? <InboxProfileScreen user={user} authenticated={authenticated} onNotice={notify} onSignOut={() => { void signOut(); }} onSignIn={() => setPhase("auth")} onOpenSettings={() => setSettingsOpen(true)} /> : null}
             {isMoreTab(tab) ? <ComingNextScreen section={MORE_SECTIONS.find((section) => section.name === tab) ?? MORE_SECTIONS[0]!} onBack={() => setTab("Home")} /> : null}
           </View>
@@ -398,8 +427,30 @@ export default function AppIndex() {
           <GlassSurface intensity={40} style={styles.commentSheet}>
             <View style={styles.handle} />
             <View style={styles.commentHeading}><View><Text style={styles.commentTitle}>Join the conversation</Text><Text style={styles.commentSub}>A kind word goes a long way.</Text></View><Pressable accessibilityRole="button" accessibilityLabel="Close comments" onPress={() => setCommentPost(null)} style={styles.closeButton}><Ionicons name="close" size={18} color={colors.textMuted} /></Pressable></View>
-            <ScrollView style={[styles.commentContext, webVerticalScrollStyle]} showsVerticalScrollIndicator><Text style={styles.commentPostCaption}>{commentPost?.caption ?? "Shared a moment with you."}</Text><Text style={styles.commentEmpty}>Be the first to leave a little love. ✨</Text></ScrollView>
-            <View style={styles.commentComposer}><TextInput value={commentDraft} onChangeText={setCommentDraft} placeholder="Write a reply…" placeholderTextColor={colors.textQuiet} style={styles.commentInput} maxLength={5000} multiline /><AppButton title="" accessibilityLabel="Send reply" onPress={() => void addComment()} disabled={!commentDraft.trim() || commentBusy} loading={commentBusy} icon={<Ionicons name="arrow-up" size={17} color="#FFFFFF" />} style={styles.commentSend} /></View>
+            <ScrollView style={[styles.commentContext, webVerticalScrollStyle]} showsVerticalScrollIndicator>
+              <Text style={styles.commentPostCaption}>{commentPost?.caption ?? "Shared a moment with you."}</Text>
+              {commentsLoading ? <ActivityIndicator color={colors.violetLight} style={{ paddingVertical: 30 }} /> : null}
+              {!commentsLoading && commentItems.length === 0 ? (
+                <Text style={styles.commentEmpty}>No comments yet — be the first to reply.</Text>
+              ) : null}
+              {commentItems.map((comment) => (
+                <View key={comment.id} style={styles.commentRow}>
+                  <View style={styles.commentRowMeta}>
+                    <Text style={styles.commentRowAuthor}>{comment.author.displayName}</Text>
+                    <Text style={styles.commentRowHandle}>@{comment.author.username}</Text>
+                  </View>
+                  <Text style={styles.commentRowBody}>{comment.body}</Text>
+                </View>
+              ))}
+            </ScrollView>
+            {authenticated ? (
+              <View style={styles.commentComposer}><TextInput value={commentDraft} onChangeText={setCommentDraft} placeholder="Write a reply…" placeholderTextColor={colors.textQuiet} style={styles.commentInput} maxLength={5000} multiline /><AppButton title="" accessibilityLabel="Send reply" onPress={() => void addComment()} disabled={!commentDraft.trim() || commentBusy} loading={commentBusy} icon={<Ionicons name="arrow-up" size={17} color="#FFFFFF" />} style={styles.commentSend} /></View>
+            ) : (
+              <Pressable onPress={() => { setCommentPost(null); setPhase("auth"); }} style={styles.commentSignIn} accessibilityRole="button" accessibilityLabel="Sign in to comment">
+                <Ionicons name="lock-closed-outline" size={15} color={colors.violetLight} />
+                <Text style={styles.commentSignInText}>Sign in to like, comment, and save</Text>
+              </Pressable>
+            )}
           </GlassSurface>
         </KeyboardAvoidingView>
       </Modal>
@@ -693,6 +744,13 @@ const styles = StyleSheet.create({
   commentContext: { flexGrow: 1, marginTop: 15 },
   commentPostCaption: { color: colors.textMuted, fontSize: 11, lineHeight: 17 },
   commentEmpty: { color: colors.textQuiet, fontSize: 10, textAlign: "center", marginTop: 45 },
+  commentRow: { marginTop: 12, padding: 11, borderRadius: 14, backgroundColor: "rgba(255,255,255,0.045)" },
+  commentRowMeta: { flexDirection: "row", alignItems: "center", gap: 6, marginBottom: 4 },
+  commentRowAuthor: { color: colors.text, fontSize: 11, fontWeight: "700" },
+  commentRowHandle: { color: colors.textMuted, fontSize: 9 },
+  commentRowBody: { color: colors.text, fontSize: 12, lineHeight: 18 },
+  commentSignIn: { flexDirection: "row", alignItems: "center", gap: 8, paddingTop: 12, borderTopWidth: 1, borderColor: colors.border },
+  commentSignInText: { color: colors.violetLight, fontSize: 12, fontWeight: "700" },
   commentComposer: { flexDirection: "row", alignItems: "center", gap: 9, paddingTop: 12, borderTopWidth: 1, borderColor: colors.border },
   commentInput: { flex: 1, minHeight: 42, maxHeight: 96, borderRadius: 14, backgroundColor: colors.surface, color: colors.text, paddingHorizontal: 12, paddingVertical: 10, fontSize: 11 },
   commentSend: { width: 45, paddingHorizontal: 0 },

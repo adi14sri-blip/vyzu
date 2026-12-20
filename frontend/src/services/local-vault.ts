@@ -1,4 +1,4 @@
-import type { ConversationSummary, InboxMessage, InboxNote, NumberStatus, UserProfile } from "./api";
+import type { ConversationSummary, ExternalBookmark, InboxMessage, InboxNote, NumberStatus, UserProfile } from "./api";
 
 /**
  * Local-first encrypted vault.
@@ -64,6 +64,8 @@ export interface VaultSnapshot {
   notes: InboxNote[];
   drafts: Record<string, string>;
   myNote: string | null;
+  /** Saved external (PeerTube/Bluesky/Open Web) bookmarks, mirrored encrypted. */
+  bookmarks: ExternalBookmark[];
 }
 
 export interface VyzuBackupFile {
@@ -573,6 +575,47 @@ function identityFromProfile(profile: UserProfile): StoredIdentity | null {
   });
 }
 
+function sanitizeHttpsUrl(raw: unknown, maxLength: number): string | null {
+  if (typeof raw !== "string") return null;
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.length > maxLength) return null;
+  try {
+    const url = new URL(trimmed);
+    if (url.protocol !== "https:" || url.username || url.password) return null;
+    return url.toString();
+  } catch {
+    return null;
+  }
+}
+
+const BOOKMARK_SOURCES: readonly string[] = ["PEERTUBE", "BLUESKY", "OPEN_WEB"];
+
+/** Only well-formed, https-only bookmark metadata can enter the vault. */
+export function sanitizeBookmarks(raw: unknown): ExternalBookmark[] {
+  if (!Array.isArray(raw)) return [];
+  const output: ExternalBookmark[] = [];
+  const seen = new Set<string>();
+  for (const entry of raw) {
+    if (!isRecord(entry)) continue;
+    const source = typeof entry.source === "string" ? entry.source : "";
+    const externalId = typeof entry.externalId === "string" ? entry.externalId.trim() : "";
+    if (!BOOKMARK_SOURCES.includes(source) || !/^[A-Za-z0-9:._~-]{3,200}$/.test(externalId)) continue;
+    const key = `${source}:${externalId}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    output.push({
+      source: source as ExternalBookmark["source"],
+      externalId,
+      title: typeof entry.title === "string" ? entry.title.trim().slice(0, 300) || null : null,
+      url: sanitizeHttpsUrl(entry.url, 600),
+      thumbnailUrl: sanitizeHttpsUrl(entry.thumbnailUrl, 600),
+      createdAt: typeof entry.createdAt === "string" ? entry.createdAt.slice(0, 40) : new Date().toISOString()
+    });
+    if (output.length >= 200) break;
+  }
+  return output;
+}
+
 function sanitizeSnapshot(raw: unknown): VaultSnapshot | null {
   if (!isRecord(raw)) return null;
   if (raw.version !== undefined && raw.version !== 1) return null;
@@ -589,6 +632,7 @@ function sanitizeSnapshot(raw: unknown): VaultSnapshot | null {
     }
   }
   const profile = sanitizeProfile(raw.profile);
+  const bookmarks = sanitizeBookmarks(raw.bookmarks);
   return {
     version: 1,
     updatedAt: typeof raw.updatedAt === "string" ? raw.updatedAt : new Date().toISOString(),
@@ -603,7 +647,8 @@ function sanitizeSnapshot(raw: unknown): VaultSnapshot | null {
     messages,
     notes: Array.isArray(raw.notes) ? (raw.notes.filter(isRecord) as unknown as InboxNote[]) : [],
     drafts,
-    myNote: typeof raw.myNote === "string" ? raw.myNote : null
+    myNote: typeof raw.myNote === "string" ? raw.myNote : null,
+    bookmarks
   };
 }
 
@@ -621,6 +666,7 @@ export function emptyVaultSnapshot(patch: Partial<VaultSnapshot> = {}): VaultSna
     notes: [],
     drafts: {},
     myNote: null,
+    bookmarks: [],
     ...patch
   };
 }
@@ -778,6 +824,36 @@ export async function mirrorMyNote(myNote: string | null): Promise<void> {
   await mutateSnapshot((current) => {
     const base = current ?? emptyVaultSnapshot();
     return { ...base, myNote: myNote?.trim() ? myNote.trim().slice(0, 60) : null };
+  });
+}
+
+/** Mirrors the server's saved external items list into the encrypted vault. */
+export async function mirrorBookmarks(items: ExternalBookmark[]): Promise<void> {
+  const safe = sanitizeBookmarks(items);
+  await mutateSnapshot((current) => {
+    const base = current ?? emptyVaultSnapshot();
+    return { ...base, bookmarks: safe };
+  });
+}
+
+/** Adds (or updates) one bookmark locally so offline reads stay truthful. */
+export async function upsertVaultBookmark(bookmark: ExternalBookmark): Promise<void> {
+  const [safe] = sanitizeBookmarks([bookmark]);
+  if (!safe) return;
+  await mutateSnapshot((current) => {
+    const base = current ?? emptyVaultSnapshot();
+    const key = `${safe.source}:${safe.externalId}`;
+    const rest = base.bookmarks.filter((item) => `${item.source}:${item.externalId}` !== key);
+    return { ...base, bookmarks: [safe, ...rest].slice(0, 200) };
+  });
+}
+
+/** Removes one bookmark locally after an un-bookmark. */
+export async function removeVaultBookmark(source: ExternalBookmark["source"], externalId: string): Promise<void> {
+  const key = `${source}:${externalId}`;
+  await mutateSnapshot((current) => {
+    const base = current ?? emptyVaultSnapshot();
+    return { ...base, bookmarks: base.bookmarks.filter((item) => `${item.source}:${item.externalId}` !== key) };
   });
 }
 

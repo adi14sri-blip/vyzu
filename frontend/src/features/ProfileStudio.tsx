@@ -1,12 +1,56 @@
-import { Alert, Pressable, ScrollView, StyleSheet, Text, View, useWindowDimensions } from "react-native";
+import { useCallback, useEffect, useState } from "react";
+import { ActivityIndicator, Alert, Linking, Pressable, ScrollView, StyleSheet, Text, View, useWindowDimensions } from "react-native";
 import { Ionicons } from "@expo/vector-icons";
 import { LinearGradient } from "expo-linear-gradient";
 import { AppButton, Avatar, GlassSurface, SectionHeading } from "../components/Primitives";
 import { NumberBadge } from "../components/NumberBadge";
-import { clearTokens, signOut as requestSignOut, type UserProfile } from "../services/api";
+import {
+  clearTokens,
+  fetchExternalBookmarks,
+  fetchProfileStats,
+  signOut as requestSignOut,
+  type ExternalBookmark,
+  type ProfileStats,
+  type UserProfile
+} from "../services/api";
 import { colors, spacing } from "../theme/tokens";
 
-/** Profile + Creator studio view, preserved from the original Inbox/Profile screen. */
+const SOURCE_LABEL: Record<ExternalBookmark["source"], string> = {
+  PEERTUBE: "PeerTube",
+  BLUESKY: "Bluesky",
+  OPEN_WEB: "Open Web"
+};
+
+const SOURCE_ICON: Record<ExternalBookmark["source"], "play-circle-outline" | "cloud-outline" | "globe-outline"> = {
+  PEERTUBE: "play-circle-outline",
+  BLUESKY: "cloud-outline",
+  OPEN_WEB: "globe-outline"
+};
+
+const EMPTY_STATS: ProfileStats = {
+  posts: 0,
+  reels: 0,
+  followers: 0,
+  following: 0,
+  reactionsReceived: 0,
+  commentsReceived: 0,
+  commentsWritten: 0
+};
+
+function compactCount(value: number): string {
+  if (!Number.isFinite(value)) return "0";
+  if (value >= 1_000_000) return `${(value / 1_000_000).toFixed(value >= 10_000_000 ? 0 : 1)}m`;
+  if (value >= 1_000) return `${(value / 1_000).toFixed(value >= 10_000 ? 0 : 1)}k`;
+  return value.toLocaleString();
+}
+
+function bookmarkDate(iso: string): string {
+  const stamp = Date.parse(iso);
+  if (!Number.isFinite(stamp)) return "";
+  return new Date(stamp).toLocaleDateString(undefined, { month: "short", day: "numeric" });
+}
+
+/** Profile + Creator studio view backed by live account stats and real saved bookmarks. */
 export function ProfileStudio({
   user,
   authenticated,
@@ -25,8 +69,43 @@ export function ProfileStudio({
   const { width } = useWindowDimensions();
   const compact = width < 360;
   const maxWidth = width > 800 ? 720 : 620;
+  const [stats, setStats] = useState<ProfileStats>(EMPTY_STATS);
+  const [bookmarks, setBookmarks] = useState<ExternalBookmark[]>([]);
+  const [loading, setLoading] = useState(false);
+  const [loaded, setLoaded] = useState(false);
+  const [loadError, setLoadError] = useState<string | null>(null);
+  const [reloadKey, setReloadKey] = useState(0);
 
-  const logout = () => {
+  useEffect(() => {
+    if (!authenticated) {
+      setStats(EMPTY_STATS);
+      setBookmarks([]);
+      setLoaded(false);
+      setLoadError(null);
+      setLoading(false);
+      return;
+    }
+    let active = true;
+    setLoading(true);
+    setLoadError(null);
+    void Promise.all([fetchProfileStats(), fetchExternalBookmarks()])
+      .then(([statsResult, bookmarkResult]) => {
+        if (!active) return;
+        setStats(statsResult);
+        setBookmarks(bookmarkResult.items);
+      })
+      .catch((cause: unknown) => {
+        if (active) setLoadError(cause instanceof Error ? cause.message : "Could not load your live profile data.");
+      })
+      .finally(() => {
+        if (!active) return;
+        setLoading(false);
+        setLoaded(true);
+      });
+    return () => { active = false; };
+  }, [authenticated, reloadKey]);
+
+  const logout = useCallback(() => {
     Alert.alert("Sign out?", "You can sign back in whenever you like.", [
       { text: "Cancel", style: "cancel" },
       {
@@ -37,7 +116,15 @@ export function ProfileStudio({
         }
       }
     ]);
-  };
+  }, [onSignOut]);
+
+  const openBookmarkSource = useCallback((bookmark: ExternalBookmark) => {
+    if (!bookmark.url) {
+      onNotice("This saved item has no source link.");
+      return;
+    }
+    void Linking.openURL(bookmark.url).catch(() => onNotice("Could not open the source link."));
+  }, [onNotice]);
 
   return (
     <ScrollView
@@ -73,11 +160,11 @@ export function ProfileStudio({
             <Ionicons name="create-outline" size={17} color={colors.text} />
           </Pressable>
         </View>
-        <Text style={styles.profileBio}>{user?.bio ?? "Collecting little moments and making room for the good ones. ✨"}</Text>
+        <Text style={styles.profileBio}>{user?.bio ?? "No bio yet — add a few words about yourself."}</Text>
         <View style={styles.profileStats}>
-          <ProfileStat count="28" label="posts" />
-          <ProfileStat count="1.2k" label="followers" />
-          <ProfileStat count="384" label="following" />
+          <ProfileStat count={authenticated ? compactCount(stats.posts) : "–"} label="posts" />
+          <ProfileStat count={authenticated ? compactCount(stats.followers) : "–"} label="followers" />
+          <ProfileStat count={authenticated ? compactCount(stats.following) : "–"} label="following" />
         </View>
         <AppButton
           title={authenticated ? "Edit your profile" : "Make it yours"}
@@ -85,32 +172,78 @@ export function ProfileStudio({
           onPress={authenticated ? () => onNotice("Profile editing is coming soon.") : onSignIn}
         />
       </GlassSurface>
+
       <View style={styles.creatorHeader}>
-        <SectionHeading title="Creator studio" action="View insights" onAction={() => onNotice("Creator analytics values shown here are sample preview metrics.")} />
-        <Text style={styles.analyticsCaption}>A little momentum, at a glance.</Text>
+        <SectionHeading title="Creator studio" action={authenticated ? "Refresh" : undefined} onAction={authenticated ? () => setReloadKey((value) => value + 1) : undefined} />
+        <Text style={styles.analyticsCaption}>Live numbers from your account — never estimated or sampled.</Text>
       </View>
-      <View style={styles.metricGrid}>
-        <MetricCard icon="eye-outline" label="Views" value="24.8k" trend="+18%" tone={colors.violetLight} />
-        <MetricCard icon="time-outline" label="Avg. watch" value="12.4s" trend="+2.1s" tone={colors.cyan} />
-        <MetricCard icon="play-skip-forward-outline" label="Completion" value="68%" trend="+6%" tone={colors.green} />
-        <MetricCard icon="cash-outline" label="Qualified views" value="8.2k" trend="Preview" tone={colors.amber} />
-      </View>
-      <View style={styles.profileTabs}>
-        {["Grid", "Reels", "Reposts", "Saved"].map((item, index) => (
-          <Pressable onPress={() => onNotice(`${item} view is ready for your posts.`)} key={item} style={styles.profileTab}>
-            <Ionicons name={["grid-outline", "play-circle-outline", "repeat-outline", "bookmark-outline"][index] as "grid-outline"} size={17} color={index === 0 ? colors.violetLight : colors.textMuted} />
-            <Text style={[styles.profileTabText, index === 0 && { color: colors.violetLight }]}>{item}</Text>
-          </Pressable>
-        ))}
-      </View>
-      <View style={styles.tileGrid}>
-        {["#4C1D95", "#0E7490", "#9A3412", "#065F46", "#831843", "#3730A3"].map((color, index) => (
-          <Pressable key={index} onPress={() => onNotice("Your creator grid will fill up with your posts.")} style={[styles.profileTile, { backgroundColor: color }]}>
-            <Ionicons name={["sparkles", "leaf", "sunny", "flower", "moon", "water"][index] as "sparkles"} size={23} color="rgba(255,255,255,0.85)" />
-          </Pressable>
-        ))}
-      </View>
-      <Text style={styles.previewFinePrint}>Insights are sample values until creator analytics are connected.</Text>
+
+      {!authenticated ? (
+        <GlassSurface intensity={14} style={styles.emptyCard}>
+          <Ionicons name="lock-closed-outline" size={24} color={colors.violetLight} />
+          <Text style={styles.emptyTitle}>Sign in to see your studio</Text>
+          <Text style={styles.emptyCopy}>Your posts, followers, reactions, and saved items show up here once you sign in.</Text>
+          <AppButton title="Sign in" onPress={onSignIn} style={{ marginTop: 8 }} />
+        </GlassSurface>
+      ) : loading && !loaded ? (
+        <View style={styles.loadingRow}><ActivityIndicator color={colors.violetLight} /><Text style={styles.loadingText}>Loading your live stats…</Text></View>
+      ) : loadError ? (
+        <GlassSurface intensity={14} style={styles.emptyCard}>
+          <Ionicons name="cloud-offline-outline" size={24} color={colors.violetLight} />
+          <Text style={styles.emptyTitle}>Couldn’t load your studio</Text>
+          <Text style={styles.emptyCopy}>{loadError}</Text>
+          <AppButton title="Try again" variant="outline" onPress={() => setReloadKey((value) => value + 1)} style={{ marginTop: 8 }} />
+        </GlassSurface>
+      ) : (
+        <>
+          <View style={styles.metricGrid}>
+            <MetricCard icon="heart-outline" label="Reactions received" value={compactCount(stats.reactionsReceived)} tone={colors.violetLight} />
+            <MetricCard icon="chatbubble-ellipses-outline" label="Comments received" value={compactCount(stats.commentsReceived)} tone={colors.cyan} />
+            <MetricCard icon="play-circle-outline" label="Reels published" value={compactCount(stats.reels)} tone={colors.green} />
+            <MetricCard icon="create-outline" label="Comments written" value={compactCount(stats.commentsWritten)} tone={colors.amber} />
+          </View>
+
+          <View style={styles.savedHeader}>
+            <SectionHeading title="Saved from the web" />
+            <Text style={styles.analyticsCaption}>Bookmarks you saved inside Vyzu from PeerTube, Bluesky, and the open web.</Text>
+          </View>
+          {bookmarks.length === 0 ? (
+            <GlassSurface intensity={14} style={styles.emptyCard}>
+              <Ionicons name="bookmark-outline" size={24} color={colors.violetLight} />
+              <Text style={styles.emptyTitle}>Nothing saved yet</Text>
+              <Text style={styles.emptyCopy}>Bookmark a PeerTube video or Bluesky post and it will show up here.</Text>
+            </GlassSurface>
+          ) : (
+            <View style={styles.savedList}>
+              {bookmarks.map((bookmark) => (
+                <GlassSurface key={`${bookmark.source}:${bookmark.externalId}`} intensity={14} style={styles.savedRow}>
+                  <View style={styles.savedIcon}>
+                    <Ionicons name={SOURCE_ICON[bookmark.source]} size={17} color={colors.violetLight} />
+                  </View>
+                  <View style={{ flex: 1, minWidth: 0 }}>
+                    <Text numberOfLines={1} style={styles.savedTitle}>{bookmark.title?.trim() || "Saved item"}</Text>
+                    <Text numberOfLines={1} style={styles.savedMeta}>
+                      {SOURCE_LABEL[bookmark.source]}{bookmark.createdAt ? ` · saved ${bookmarkDate(bookmark.createdAt)}` : ""}
+                    </Text>
+                  </View>
+                  {bookmark.url ? (
+                    <Pressable
+                      onPress={() => openBookmarkSource(bookmark)}
+                      style={styles.sourceLink}
+                      hitSlop={6}
+                      accessibilityRole="link"
+                      accessibilityLabel="Source: open original item"
+                    >
+                      <Text style={styles.sourceLinkText}>Source</Text>
+                      <Ionicons name="open-outline" size={10} color={colors.textQuiet} />
+                    </Pressable>
+                  ) : null}
+                </GlassSurface>
+              ))}
+            </View>
+          )}
+        </>
+      )}
       <View style={{ height: 24 }} />
     </ScrollView>
   );
@@ -125,7 +258,17 @@ function ProfileStat({ count, label }: { count: string; label: string }) {
   );
 }
 
-function MetricCard({ icon, label, value, trend, tone }: { icon: "eye-outline" | "time-outline" | "play-skip-forward-outline" | "cash-outline"; label: string; value: string; trend: string; tone: string }) {
+function MetricCard({
+  icon,
+  label,
+  value,
+  tone
+}: {
+  icon: "heart-outline" | "chatbubble-ellipses-outline" | "play-circle-outline" | "create-outline";
+  label: string;
+  value: string;
+  tone: string;
+}) {
   const tint = tone === colors.cyan ? "rgba(6,182,212,0.12)" : tone === colors.green ? "rgba(52,211,153,0.12)" : tone === colors.amber ? "rgba(251,191,36,0.12)" : "rgba(124,58,237,0.12)";
   return (
     <View style={styles.metricCard}>
@@ -134,7 +277,6 @@ function MetricCard({ icon, label, value, trend, tone }: { icon: "eye-outline" |
       </View>
       <Text style={styles.metricLabel}>{label}</Text>
       <Text style={styles.metricValue}>{value}</Text>
-      <Text style={[styles.metricTrend, { color: tone }]}>{trend}</Text>
     </View>
   );
 }
@@ -161,17 +303,23 @@ const styles = StyleSheet.create({
   profileStatCount: { color: colors.text, fontSize: 14, fontWeight: "800" },
   profileStatLabel: { color: colors.textQuiet, fontSize: 8 },
   creatorHeader: { marginTop: 21, marginBottom: 12 },
-  analyticsCaption: { color: colors.textQuiet, fontSize: 9, marginTop: -7 },
+  analyticsCaption: { color: colors.textQuiet, fontSize: 9, marginTop: 2, lineHeight: 13 },
+  loadingRow: { flexDirection: "row", alignItems: "center", justifyContent: "center", gap: 8, paddingVertical: 26 },
+  loadingText: { color: colors.textMuted, fontSize: 11 },
+  emptyCard: { alignItems: "center", gap: 7, paddingVertical: 24, paddingHorizontal: 18, borderRadius: 18 },
+  emptyTitle: { color: colors.text, fontSize: 13, fontWeight: "700", marginTop: 3 },
+  emptyCopy: { color: colors.textMuted, fontSize: 10.5, textAlign: "center", lineHeight: 16 },
   metricGrid: { flexDirection: "row", flexWrap: "wrap", marginHorizontal: -4 },
   metricCard: { width: "50%", marginBottom: 8, padding: 12, borderRadius: 16, borderWidth: 1, borderColor: colors.border, backgroundColor: colors.surface },
   metricIcon: { width: 30, height: 30, borderRadius: 10, alignItems: "center", justifyContent: "center", marginBottom: 9 },
   metricLabel: { color: colors.textMuted, fontSize: 9 },
   metricValue: { color: colors.text, fontSize: 18, fontWeight: "800", marginTop: 3 },
-  metricTrend: { fontSize: 8, fontWeight: "700", marginTop: 4 },
-  profileTabs: { flexDirection: "row", justifyContent: "space-around", paddingVertical: 13, marginTop: 12, borderBottomWidth: 1, borderColor: colors.border },
-  profileTab: { alignItems: "center", gap: 5 },
-  profileTabText: { color: colors.textMuted, fontSize: 8 },
-  tileGrid: { flexDirection: "row", flexWrap: "wrap", gap: 4, marginTop: 8 },
-  profileTile: { width: "32%", aspectRatio: 1, borderRadius: 12, alignItems: "center", justifyContent: "center" },
-  previewFinePrint: { color: colors.textQuiet, fontSize: 8, textAlign: "center", marginTop: 12 }
+  savedHeader: { marginTop: 16, marginBottom: 10 },
+  savedList: { gap: 8 },
+  savedRow: { flexDirection: "row", alignItems: "center", gap: 10, padding: 11, borderRadius: 15 },
+  savedIcon: { width: 34, height: 34, borderRadius: 11, alignItems: "center", justifyContent: "center", backgroundColor: "rgba(124,58,237,0.14)" },
+  savedTitle: { color: colors.text, fontSize: 11.5, fontWeight: "700" },
+  savedMeta: { color: colors.textMuted, fontSize: 9, marginTop: 3 },
+  sourceLink: { flexDirection: "row", alignItems: "center", gap: 3, paddingHorizontal: 6, paddingVertical: 4 },
+  sourceLinkText: { color: colors.textQuiet, fontSize: 8.5, fontWeight: "700" }
 });

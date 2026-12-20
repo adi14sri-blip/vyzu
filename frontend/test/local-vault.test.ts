@@ -9,6 +9,7 @@ import {
   emptyVaultSnapshot,
   encryptString,
   exportVyzuBackup,
+  mirrorBookmarks,
   mirrorConversations,
   mirrorDraft,
   mirrorMessages,
@@ -18,11 +19,14 @@ import {
   parseVyzuBackup,
   readActiveVault,
   readPreferences,
+  removeVaultBookmark,
   restoreVyzuBackup,
+  sanitizeBookmarks,
+  upsertVaultBookmark,
   writePreferences,
   type VaultSnapshot
 } from "../src/services/local-vault";
-import type { ConversationSummary, InboxMessage, InboxNote, UserProfile } from "../src/services/api";
+import type { ConversationSummary, ExternalBookmark, InboxMessage, InboxNote, UserProfile } from "../src/services/api";
 
 const profile: UserProfile = {
   id: "user_alice",
@@ -267,6 +271,53 @@ test("vault identity stores only whitelisted metadata and never OTP codes or sec
   assert.equal(promoted?.identity?.searchNumber, null);
   // Existing profile fields survive the identity refresh.
   assert.equal(promoted?.profile?.email, "numbers@example.com");
+});
+
+test("external bookmarks mirror into the encrypted vault with https-only sanitization", async () => {
+  const adapter = createMemoryVaultAdapter();
+  configureVaultStorage(adapter);
+  const at = "2026-12-20T12:00:00.000Z";
+  const bookmark: ExternalBookmark = {
+    source: "PEERTUBE",
+    externalId: "peertube:framatube.org:vid-123",
+    title: "Night sky walkthrough",
+    url: "https://framatube.org/w/vid-123",
+    thumbnailUrl: "https://framatube.org/thumb.jpg",
+    createdAt: at
+  };
+  await upsertVaultBookmark(bookmark);
+  await upsertVaultBookmark({
+    source: "BLUESKY",
+    externalId: "bluesky:did:plc:abc:rkey",
+    title: "Unsafe link",
+    url: "javascript:alert(1)",
+    thumbnailUrl: "http://insecure.example/thumb.jpg",
+    createdAt: at
+  });
+  let snapshot = await readActiveVault();
+  assert.equal(snapshot?.bookmarks.length, 2);
+  const peertube = snapshot?.bookmarks.find((item) => item.source === "PEERTUBE");
+  assert.equal(peertube?.title, "Night sky walkthrough");
+  assert.equal(peertube?.url, "https://framatube.org/w/vid-123");
+  const unsafe = snapshot?.bookmarks.find((item) => item.source === "BLUESKY");
+  assert.equal(unsafe?.url, null, "non-https urls must never enter the vault");
+  assert.equal(unsafe?.thumbnailUrl, null, "insecure thumbnails must never enter the vault");
+
+  // A full server mirror replaces bookmarks and deduplicates by (source, externalId).
+  await mirrorBookmarks([
+    bookmark,
+    { ...bookmark, title: "Duplicate should collapse" },
+    { ...bookmark, source: "OPEN_WEB", externalId: "openweb:item-1", url: "not a url" }
+  ]);
+  snapshot = await readActiveVault();
+  assert.equal(snapshot?.bookmarks.length, 2);
+  assert.equal(snapshot?.bookmarks.every((item) => item.source === "PEERTUBE" || item.source === "OPEN_WEB"), true);
+  assert.equal(snapshot?.bookmarks.find((item) => item.source === "OPEN_WEB")?.url, null);
+  assert.equal(sanitizeBookmarks([{ source: "MASTODON", externalId: "abc", url: "https://x.test" }]).length, 0);
+
+  await removeVaultBookmark("PEERTUBE", bookmark.externalId);
+  snapshot = await readActiveVault();
+  assert.equal(snapshot?.bookmarks.some((item) => item.externalId === bookmark.externalId), false);
 });
 
 // Keep TypeScript aware that snapshot shape remains serializable for future tests.

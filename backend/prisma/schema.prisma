@@ -185,6 +185,14 @@ enum ReportTargetType {
   BLUESKY
 }
 
+/// External open-web content sources that Vyzu users can like, comment on and
+/// bookmark inside Vyzu without leaving the app.
+enum ExternalSource {
+  PEERTUBE
+  BLUESKY
+  OPEN_WEB
+}
+
 /**
  * Coarse, server-computed age group used for content safety filters.
  * The raw birth year is never returned to clients or written to logs.
@@ -311,6 +319,9 @@ model User {
   driftBottleReplies    DriftBottleReply[]
   miniProgramUsages     MiniProgramUsage[]
   vibePulses            VibePulse[]
+  externalReactions     ExternalReaction[]
+  externalComments      ExternalComment[]
+  externalBookmarks     ExternalBookmark[]
 
   @@index([createdAt])
   @@index([deletedAt])
@@ -1454,5 +1465,54 @@ model VibePulse {
   user       User     @relation(fields: [userId], references: [id], onDelete: Cascade)
 
   @@index([expiresAt, createdAt])
+  @@index([userId, createdAt])
+}
+
+/// Native in-app Like on an external (PeerTube/Bluesky/Open Web) item, keyed
+/// by the source item identity so counts stay accurate across all viewers.
+model ExternalReaction {
+  id         String         @id @default(cuid())
+  source     ExternalSource
+  externalId String         @db.VarChar(200)
+  userId     String
+  createdAt  DateTime       @default(now()) @db.Timestamptz(6)
+  user       User           @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@unique([source, externalId, userId])
+  @@index([source, externalId])
+  @@index([userId, createdAt])
+}
+
+/// Native in-app community reply written on Vyzu for an external item.
+model ExternalComment {
+  id         String            @id @default(cuid())
+  source     ExternalSource
+  externalId String            @db.VarChar(200)
+  authorId   String
+  parentId   String?
+  body       String            @db.VarChar(1000)
+  createdAt  DateTime          @default(now()) @db.Timestamptz(6)
+  deletedAt  DateTime?         @db.Timestamptz(6)
+  author     User              @relation(fields: [authorId], references: [id], onDelete: Cascade)
+  parent     ExternalComment?  @relation("ExternalCommentThread", fields: [parentId], references: [id], onDelete: Cascade)
+  replies    ExternalComment[] @relation("ExternalCommentThread")
+
+  @@index([source, externalId, createdAt])
+  @@index([authorId, createdAt])
+}
+
+/// Bookmark/Save of an external item into a Vyzu profile.
+model ExternalBookmark {
+  id           String         @id @default(cuid())
+  source       ExternalSource
+  externalId   String         @db.VarChar(200)
+  userId       String
+  title        String?        @db.VarChar(300)
+  url          String?        @db.VarChar(600)
+  thumbnailUrl String?        @db.VarChar(600)
+  createdAt    DateTime       @default(now()) @db.Timestamptz(6)
+  user         User           @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@unique([source, externalId, userId])
   @@index([userId, createdAt])
 }

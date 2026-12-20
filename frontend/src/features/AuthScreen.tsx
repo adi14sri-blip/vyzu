@@ -547,7 +547,7 @@ const AuthCardPanel = memo(function AuthCardPanel({
                 <Text style={styles.legal}>By continuing, you agree to our <Text style={styles.legalLink}>Terms</Text> and <Text style={styles.legalLink}>Privacy Policy</Text>.</Text>
               </GlassCard>
               <AppButton title="Explore the preview" variant="ghost" onPress={onPreview} icon={<Ionicons name="sparkles-outline" size={17} color={colors.violetLight} />} style={styles.previewButton} />
-              <Text style={styles.previewHint}>Look around with sample content · no account needed</Text>
+              <Text style={styles.previewHint}>Look around the preview · no account needed</Text>
     </Animated.View>
   );
 });
@@ -575,11 +575,30 @@ const AuthStory = memo(function AuthStory() {
       </View>
       <View style={styles.creatorFloatCard}>
         <LinearGradient colors={["rgba(124,58,237,0.2)", "rgba(6,182,212,0.12)"]} style={StyleSheet.absoluteFill} />
-        <View style={styles.floatCardTop}><View style={styles.floatAvatar}><Text style={styles.floatAvatarText}>M</Text></View><View style={{ flex: 1 }}><Text style={styles.floatName}>maya.creates <Text style={{ color: colors.cyan }}>✦</Text></Text><Text style={styles.floatMeta}>making a little magic</Text></View><Ionicons name="sparkles" size={18} color={colors.violetLight} /></View>
-        <View style={styles.floatArtwork}><View style={styles.artShapeOne} /><View style={styles.artShapeTwo} /><Text style={styles.artworkText}>MAKE{`\n`}ROOM{`\n`}FOR JOY</Text></View>
-        <View style={styles.floatCardBottom}><Text style={styles.floatMeta}>♡  2.4k</Text><Text style={styles.floatMeta}>✦  your kind of people</Text></View>
+        <View style={styles.floatCardTop}>
+          <View style={styles.floatAvatar}><Ionicons name="people-outline" size={19} color="#FFFFFF" /></View>
+          <View style={{ flex: 1 }}>
+            <Text style={styles.floatName}>Real people, real moments</Text>
+            <Text style={styles.floatMeta}>No filler feeds. What you see is live.</Text>
+          </View>
+          <Ionicons name="sparkles" size={18} color={colors.violetLight} />
+        </View>
+        <View style={styles.promiseList}>
+          <View style={styles.promiseRow}>
+            <Ionicons name="play-circle-outline" size={16} color={colors.amber} />
+            <Text style={styles.promiseText}>Watch PeerTube videos without leaving Vyzu</Text>
+          </View>
+          <View style={styles.promiseRow}>
+            <Ionicons name="chatbubble-ellipses-outline" size={15} color={colors.cyan} />
+            <Text style={styles.promiseText}>Like, comment, and bookmark right in the app</Text>
+          </View>
+          <View style={styles.promiseRow}>
+            <Ionicons name="lock-closed-outline" size={15} color={colors.violetLight} />
+            <Text style={styles.promiseText}>Your saved items stay in your encrypted vault</Text>
+          </View>
+        </View>
       </View>
-      <View style={styles.authSocialProof}><View style={styles.proofFaces}><View style={[styles.proofFace, { backgroundColor: "#7C3AED" }]} /><View style={[styles.proofFace, { backgroundColor: "#0891B2" }]} /><View style={[styles.proofFace, { backgroundColor: "#DB2777" }]} /><View style={[styles.proofFace, { backgroundColor: "#059669" }]} /></View><Text style={styles.proofText}>A softer corner of the internet.</Text></View>
+      <View style={styles.authSocialProof}><Text style={styles.proofText}>Private by design · Built for real people.</Text></View>
     </Animated.View>
   );
 });
@@ -677,6 +696,9 @@ const styles = StyleSheet.create({
   artShapeTwo: { position: "absolute", width: 100, height: 100, borderRadius: 30, backgroundColor: "#06B6D4", opacity: 0.74, right: 90, top: 45, transform: [{ rotate: "32deg" }] },
   artworkText: { color: "#FFFFFF", fontSize: 23, lineHeight: 24, fontWeight: "900", letterSpacing: 1.3, textShadowColor: "#09090B", textShadowRadius: 14 },
   floatCardBottom: { marginTop: 14, flexDirection: "row", justifyContent: "space-between" },
+  promiseList: { marginTop: 15, gap: 10 },
+  promiseRow: { flexDirection: "row", alignItems: "center", gap: 9 },
+  promiseText: { flex: 1, color: colors.textMuted, fontSize: 11, lineHeight: 15 },
   authSocialProof: { flexDirection: "row", alignItems: "center", gap: 13, marginTop: 22 },
   proofFaces: { flexDirection: "row", paddingLeft: 2 },
   proofFace: { width: 21, height: 21, borderRadius: 12, borderWidth: 2, borderColor: colors.background, marginLeft: -3 },

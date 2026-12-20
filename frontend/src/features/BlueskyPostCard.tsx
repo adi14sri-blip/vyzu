@@ -1,5 +1,5 @@
 import { memo, useMemo } from "react";
-import { Image, Pressable, StyleSheet, Text, View } from "react-native";
+import { Image, Linking, Pressable, StyleSheet, Text, View } from "react-native";
 import { Ionicons } from "@expo/vector-icons";
 import { GlassSurface } from "../components/Primitives";
 import type { BlueskyFeedItem } from "../services/api";
@@ -26,21 +26,35 @@ function relativeTime(createdAt: string): string {
   return `${Math.floor(hours / 24)}d`;
 }
 
+export interface BlueskyCardInteraction {
+  vyzuLikesCount: number;
+  likedByMe: boolean;
+  bookmarkedByMe: boolean;
+  /** Native Vyzu community comments written on this item. */
+  vyzuCommentsCount: number;
+}
+
 export const BlueskyPostCard = memo(function BlueskyPostCard({
   item,
   index,
   fontSize,
-  canOpenExternal,
   reporting,
-  onOpen,
+  interaction,
+  busy,
+  onToggleLike,
+  onToggleSave,
+  onOpenComments,
   onReport
 }: {
   item: BlueskyFeedItem;
   index: number;
   fontSize: number;
-  canOpenExternal: boolean;
   reporting: boolean;
-  onOpen: (item: BlueskyFeedItem) => void;
+  interaction?: BlueskyCardInteraction;
+  busy?: boolean;
+  onToggleLike: (item: BlueskyFeedItem) => void;
+  onToggleSave: (item: BlueskyFeedItem) => void;
+  onOpenComments: (item: BlueskyFeedItem) => void;
   onReport: (item: BlueskyFeedItem) => void;
 }) {
   const time = useMemo(() => relativeTime(item.createdAt), [item.createdAt]);
@@ -50,6 +64,11 @@ export const BlueskyPostCard = memo(function BlueskyPostCard({
   const images = item.images.slice(0, 4);
   const firstAlt = images.find((image) => image.alt)?.alt ?? "";
   const handleLabel = item.author.handle || item.author.username;
+  const vyzuLikes = interaction?.vyzuLikesCount ?? 0;
+  const liked = interaction?.likedByMe ?? false;
+  const bookmarked = interaction?.bookmarkedByMe ?? false;
+  const totalLikes = item.likes + vyzuLikes;
+  const totalComments = item.replies + (interaction?.vyzuCommentsCount ?? 0);
 
   return (
     <View style={styles.cardWrap}>
@@ -76,15 +95,21 @@ export const BlueskyPostCard = memo(function BlueskyPostCard({
               {time ? <Text style={styles.postMeta}>{time}</Text> : null}
             </View>
           </View>
-          <View style={styles.sourceMark} accessibilityLabel="Bluesky post">
-            <Ionicons name="planet-outline" size={16} color={colors.cyan} />
-          </View>
+          <Pressable
+            onPress={() => { void Linking.openURL(item.url); }}
+            style={styles.sourceMark}
+            hitSlop={6}
+            accessibilityRole="link"
+            accessibilityLabel="Source: open original Bluesky post"
+          >
+            <Text style={styles.sourceMarkText}>Source</Text>
+          </Pressable>
         </View>
 
         <Pressable
-          onPress={() => onOpen(item)}
-          accessibilityRole="link"
-          accessibilityLabel={`Open original Bluesky post by ${item.author.displayName}`}
+          onPress={() => onOpenComments(item)}
+          accessibilityRole="button"
+          accessibilityLabel={`Open comments on this Bluesky post by ${item.author.displayName}`}
           style={styles.openArea}
         >
           {item.text ? (
@@ -109,18 +134,41 @@ export const BlueskyPostCard = memo(function BlueskyPostCard({
         </Pressable>
 
         <View style={styles.engagementRow}>
-          <View style={styles.engagementItem}>
-            <Ionicons name="heart-outline" size={14} color={colors.textMuted} />
-            <Text style={styles.engagementText}>{item.likes.toLocaleString()}</Text>
-          </View>
-          <View style={styles.engagementItem}>
+          <Pressable
+            onPress={() => onToggleLike(item)}
+            disabled={busy}
+            style={styles.engagementButton}
+            hitSlop={6}
+            accessibilityRole="button"
+            accessibilityLabel={`${liked ? "Unlike" : "Like"} this post. ${totalLikes} likes, ${vyzuLikes} on Vyzu`}
+          >
+            <Ionicons name={liked ? "heart" : "heart-outline"} size={15} color={liked ? colors.rose : colors.textMuted} />
+            <Text style={[styles.engagementText, liked && { color: colors.rose }]}>{totalLikes.toLocaleString()}</Text>
+          </Pressable>
+          <Pressable
+            onPress={() => onOpenComments(item)}
+            style={styles.engagementButton}
+            hitSlop={6}
+            accessibilityRole="button"
+            accessibilityLabel={`Comments. ${totalComments} total`}
+          >
             <Ionicons name="chatbubble-outline" size={13} color={colors.textMuted} />
-            <Text style={styles.engagementText}>{item.replies.toLocaleString()}</Text>
-          </View>
+            <Text style={styles.engagementText}>{totalComments.toLocaleString()}</Text>
+          </Pressable>
           <View style={styles.engagementItem}>
             <Ionicons name="repeat-outline" size={15} color={colors.textMuted} />
             <Text style={styles.engagementText}>{item.reposts.toLocaleString()}</Text>
           </View>
+          <Pressable
+            onPress={() => onToggleSave(item)}
+            disabled={busy}
+            style={styles.engagementButton}
+            hitSlop={6}
+            accessibilityRole="button"
+            accessibilityLabel={bookmarked ? "Remove bookmark" : "Bookmark this post"}
+          >
+            <Ionicons name={bookmarked ? "bookmark" : "bookmark-outline"} size={14} color={bookmarked ? colors.violetLight : colors.textMuted} />
+          </Pressable>
           <Pressable
             onPress={() => onReport(item)}
             disabled={reporting}
@@ -132,19 +180,11 @@ export const BlueskyPostCard = memo(function BlueskyPostCard({
             <Ionicons name="flag-outline" size={12} color={colors.textMuted} />
             <Text style={styles.reportText}>{reporting ? "Reporting…" : "Report"}</Text>
           </Pressable>
-          <Pressable
-            onPress={() => onOpen(item)}
-            style={styles.openButton}
-            hitSlop={6}
-            accessibilityRole="link"
-            accessibilityLabel="Open original Bluesky post"
-          >
-            <Text style={styles.openButtonText}>Open</Text>
-            <Ionicons name="open-outline" size={12} color={colors.violetLight} />
-          </Pressable>
         </View>
-        {!canOpenExternal ? (
-          <Text style={styles.safePreviewHint}>Safe preview · verify age to open on Bluesky</Text>
+        {vyzuLikes > 0 ? (
+          <Text style={styles.vyzuNote}>
+            {vyzuLikes} {vyzuLikes === 1 ? "like" : "likes"} from Vyzu · {item.likes.toLocaleString()} on Bluesky
+          </Text>
         ) : null}
       </GlassSurface>
     </View>
@@ -176,15 +216,16 @@ const styles = StyleSheet.create({
   blueskyBadgeText: { color: colors.cyan, fontSize: 9, fontWeight: "700", letterSpacing: 0.1, flexShrink: 1 },
   postMeta: { color: colors.textQuiet, fontSize: 10 },
   sourceMark: {
-    width: 30,
-    height: 30,
-    borderRadius: 11,
+    paddingHorizontal: 7,
+    paddingVertical: 5,
+    borderRadius: 9,
     alignItems: "center",
     justifyContent: "center",
-    backgroundColor: "rgba(6,182,212,0.08)",
+    backgroundColor: "rgba(6,182,212,0.06)",
     borderWidth: 1,
-    borderColor: "rgba(6,182,212,0.16)"
+    borderColor: "rgba(6,182,212,0.14)"
   },
+  sourceMarkText: { color: colors.textQuiet, fontSize: 8, fontWeight: "700", letterSpacing: 0.2 },
   openArea: { marginTop: 9 },
   postText: { color: colors.text, opacity: 0.92, marginBottom: 10 },
   imageGrid: { flexDirection: "row", flexWrap: "wrap", gap: 6 },
@@ -195,13 +236,14 @@ const styles = StyleSheet.create({
   engagementRow: {
     flexDirection: "row",
     alignItems: "center",
-    gap: 12,
+    gap: 13,
     borderTopWidth: 1,
     borderColor: colors.border,
     marginTop: 11,
     paddingTop: 9
   },
   engagementItem: { flexDirection: "row", alignItems: "center", gap: 4 },
+  engagementButton: { flexDirection: "row", alignItems: "center", gap: 4, paddingVertical: 2 },
   engagementText: { color: colors.textMuted, fontSize: 10, fontWeight: "600" },
   reportButton: {
     flexDirection: "row",
@@ -214,7 +256,5 @@ const styles = StyleSheet.create({
     backgroundColor: "rgba(255,255,255,0.04)"
   },
   reportText: { color: colors.textMuted, fontSize: 9, fontWeight: "700" },
-  openButton: { flexDirection: "row", alignItems: "center", gap: 3, paddingVertical: 4, paddingHorizontal: 4 },
-  openButtonText: { color: colors.violetLight, fontSize: 9.5, fontWeight: "700" },
-  safePreviewHint: { color: colors.textQuiet, fontSize: 9, marginTop: 7 }
+  vyzuNote: { color: colors.textQuiet, fontSize: 8.5, marginTop: 6 }
 });

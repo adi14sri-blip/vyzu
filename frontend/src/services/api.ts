@@ -4,10 +4,13 @@ import { Platform } from "react-native";
 import "./vault-native";
 import {
   appendMirroredMessage,
+  mirrorBookmarks,
   mirrorConversations,
   mirrorMessages,
   mirrorNotes,
-  mirrorProfile
+  mirrorProfile,
+  removeVaultBookmark,
+  upsertVaultBookmark
 } from "./local-vault";
 
 const RAW_API_URL = (process.env.EXPO_PUBLIC_API_URL ?? "http://localhost:4100/v1").replace(/\/+$/, "");
@@ -845,6 +848,281 @@ export async function fetchNotes() {
   const result = await request<{ items: InboxNote[] }>("/inbox/notes");
   await safelyMirror(() => mirrorNotes(result.items));
   return result;
+}
+
+export type ExternalSourceSlug = "peertube" | "bluesky" | "open-web";
+export type ExternalSourceDb = "PEERTUBE" | "BLUESKY" | "OPEN_WEB";
+
+export interface ExternalBookmark {
+  source: ExternalSourceDb;
+  externalId: string;
+  title: string | null;
+  url: string | null;
+  thumbnailUrl: string | null;
+  createdAt: string;
+}
+
+export interface ExternalInteractionSummary {
+  source: ExternalSourceDb;
+  slug?: ExternalSourceSlug;
+  externalId: string;
+  vyzuLikesCount: number;
+  likedByMe: boolean;
+  bookmarkedByMe: boolean;
+  commentsCount: number;
+}
+
+export interface ExternalCommentItem {
+  id: string;
+  source: "peertube" | "bluesky";
+  externalId: string;
+  parentId: string | null;
+  body: string;
+  createdAt: string;
+  origin: "origin";
+  author: {
+    id: string;
+    username: string;
+    displayName: string;
+    avatarUrl: string | null;
+  };
+}
+
+export interface VyzuExternalComment {
+  id: string;
+  source: ExternalSourceDb;
+  externalId: string;
+  parentId: string | null;
+  body: string;
+  createdAt: string;
+  author: {
+    id: string;
+    username: string;
+    displayName: string;
+    avatarUrl: string | null;
+  };
+}
+
+export interface ExternalCommentsResult {
+  source: "peertube" | "bluesky";
+  externalId: string;
+  items: ExternalCommentItem[];
+  total: number;
+  cached?: boolean;
+  reason?: "UNDER_13_RESTRICTED" | "UNSAFE_SOURCE" | "UNAVAILABLE";
+}
+
+export interface OriginSyncInfo {
+  synced: boolean;
+  provider: ExternalSourceDb;
+  reason: "NOT_CONNECTED" | "NOT_IMPLEMENTED" | string;
+}
+
+export interface ExternalLikeResult {
+  source: ExternalSourceDb;
+  externalId: string;
+  likedByMe: boolean;
+  vyzuLikesCount: number;
+  originSync: OriginSyncInfo;
+}
+
+export interface ExternalBookmarkResult {
+  source: ExternalSourceDb;
+  externalId: string;
+  bookmarkedByMe: boolean;
+  originSync: OriginSyncInfo;
+}
+
+export interface ExternalCommentCreateResult {
+  comment: VyzuExternalComment;
+  commentsCount: number;
+  originSync: OriginSyncInfo;
+}
+
+export interface ProfileStats {
+  posts: number;
+  reels: number;
+  followers: number;
+  following: number;
+  reactionsReceived: number;
+  commentsReceived: number;
+  commentsWritten: number;
+}
+
+export interface HubGroup {
+  id: string;
+  name: string;
+  slug: string;
+  description: string | null;
+  mode: string;
+  createdAt: string;
+  _count?: { members: number; posts: number };
+}
+
+export interface HubListing {
+  id: string;
+  title: string;
+  description: string;
+  category: string;
+  price: string | number;
+  currency: string;
+  locationName: string | null;
+  status: string;
+  createdAt: string;
+  seller?: { id: string; username: string; displayName: string; isVerified?: boolean };
+  _count?: { saves?: number };
+}
+
+export interface HubEvent {
+  id: string;
+  title: string;
+  description: string | null;
+  startsAt: string;
+  endsAt: string | null;
+  locationName: string | null;
+  onlineUrl: string | null;
+  host?: { id: string; username: string; displayName: string };
+  _count?: { rsvps: number };
+}
+
+function externalPath(source: ExternalSourceSlug, externalId: string): string {
+  return `/feed/external/${source}/${encodeURIComponent(externalId)}`;
+}
+
+export async function fetchPeerTubeComments(instance: string, videoId: string) {
+  return request<ExternalCommentsResult>(
+    `/feed/peertube/${encodeURIComponent(instance)}/${encodeURIComponent(videoId)}/comments`
+  );
+}
+
+export async function fetchBlueskyThread(uri: string) {
+  return request<ExternalCommentsResult>(`/feed/bluesky/thread?uri=${encodeURIComponent(uri)}`);
+}
+
+export async function fetchExternalInteractionBatch(
+  items: ReadonlyArray<{ source: ExternalSourceSlug; externalId: string }>
+) {
+  return request<{ items: ExternalInteractionSummary[] }>("/feed/external/interactions/batch", {
+    method: "POST",
+    body: JSON.stringify({ items })
+  });
+}
+
+export async function fetchExternalInteractionSummary(source: ExternalSourceSlug, externalId: string) {
+  return request<ExternalInteractionSummary>(`${externalPath(source, externalId)}/interactions`);
+}
+
+export async function likeExternalItem(source: ExternalSourceSlug, externalId: string) {
+  return request<ExternalLikeResult>(`${externalPath(source, externalId)}/like`, { method: "PUT", body: JSON.stringify({}) });
+}
+
+export async function unlikeExternalItem(source: ExternalSourceSlug, externalId: string) {
+  return request<ExternalLikeResult>(`${externalPath(source, externalId)}/like`, { method: "DELETE" });
+}
+
+export async function bookmarkExternalItem(
+  source: ExternalSourceSlug,
+  externalId: string,
+  meta?: { title?: string | null; url?: string | null; thumbnailUrl?: string | null }
+) {
+  const result = await request<ExternalBookmarkResult>(`${externalPath(source, externalId)}/bookmark`, {
+    method: "PUT",
+    body: JSON.stringify(meta ?? {})
+  });
+  if (result.bookmarkedByMe) {
+    const dbSource = source === "peertube" ? "PEERTUBE" : source === "bluesky" ? "BLUESKY" : "OPEN_WEB";
+    await safelyMirror(() => upsertVaultBookmark({
+      source: dbSource,
+      externalId,
+      title: meta?.title ?? null,
+      url: meta?.url ?? null,
+      thumbnailUrl: meta?.thumbnailUrl ?? null,
+      createdAt: new Date().toISOString()
+    }));
+  }
+  return result;
+}
+
+export async function unbookmarkExternalItem(source: ExternalSourceSlug, externalId: string) {
+  const result = await request<ExternalBookmarkResult>(`${externalPath(source, externalId)}/bookmark`, { method: "DELETE" });
+  const dbSource = source === "peertube" ? "PEERTUBE" : source === "bluesky" ? "BLUESKY" : "OPEN_WEB";
+  await safelyMirror(() => removeVaultBookmark(dbSource, externalId));
+  return result;
+}
+
+export async function fetchExternalBookmarks() {
+  const result = await request<{ items: ExternalBookmark[] }>("/feed/external/bookmarks");
+  await safelyMirror(() => mirrorBookmarks(result.items));
+  return result;
+}
+
+export async function fetchExternalComments(source: ExternalSourceSlug, externalId: string) {
+  return request<{ source: ExternalSourceDb; externalId: string; items: VyzuExternalComment[]; total: number }>(
+    `${externalPath(source, externalId)}/comments`
+  );
+}
+
+export async function createExternalComment(
+  source: ExternalSourceSlug,
+  externalId: string,
+  body: string,
+  parentId?: string | null
+) {
+  return request<ExternalCommentCreateResult>(`${externalPath(source, externalId)}/comments`, {
+    method: "POST",
+    body: JSON.stringify({ body, ...(parentId ? { parentId } : {}) })
+  });
+}
+
+export async function deleteExternalComment(source: ExternalSourceSlug, externalId: string, commentId: string) {
+  return request<{ deleted: boolean; commentsCount: number }>(
+    `${externalPath(source, externalId)}/comments/${encodeURIComponent(commentId)}`,
+    { method: "DELETE" }
+  );
+}
+
+export async function fetchProfileStats() {
+  return request<ProfileStats>("/profile/stats");
+}
+
+export async function fetchHubGroups(q?: string) {
+  return request<{ items: HubGroup[] }>(`/hub/groups${q ? `?q=${encodeURIComponent(q)}` : ""}`);
+}
+
+export async function joinHubGroup(groupId: string) {
+  return request<{ member: { groupId: string; role: string } }>(`/hub/groups/${encodeURIComponent(groupId)}/join`, {
+    method: "POST",
+    body: JSON.stringify({})
+  });
+}
+
+export async function fetchHubListings(category?: string) {
+  return request<{ items: HubListing[] }>(`/hub/listings${category ? `?category=${encodeURIComponent(category)}` : ""}`);
+}
+
+export async function fetchSavedHubListings() {
+  return request<{ items: HubListing[] }>("/hub/listings/saved");
+}
+
+export async function saveHubListing(listingId: string) {
+  await request<void>(`/hub/listings/${encodeURIComponent(listingId)}/save`, { method: "PUT", body: JSON.stringify({}) });
+  return { saved: true };
+}
+
+export async function unsaveHubListing(listingId: string) {
+  await request<void>(`/hub/listings/${encodeURIComponent(listingId)}/save`, { method: "DELETE" });
+  return { saved: false };
+}
+
+export async function fetchHubEvents() {
+  return request<{ items: HubEvent[] }>("/hub/events");
+}
+
+export async function rsvpHubEvent(eventId: string, status: "GOING" | "INTERESTED") {
+  return request<{ rsvp: { eventId: string; userId: string; status: string } }>(
+    `/hub/events/${encodeURIComponent(eventId)}/rsvp`,
+    { method: "POST", body: JSON.stringify({ status }) }
+  );
 }
 
 export async function fetchLiveRooms() {
