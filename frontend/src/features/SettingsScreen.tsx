@@ -350,7 +350,7 @@ export function SettingsScreen({
                   />
                 </View>
               ))}
-              <Text style={styles.footnote}>You can always bring a tab back from here. Home, Create, Inbox and Settings stay visible.</Text>
+              <Text style={styles.footnote}>You can always bring a tab back from here. Home, Create, Inbox and the More drawer stay visible.</Text>
             </View>
 
             <Text style={styles.sectionLabel}>MESSAGE SEND MODE</Text>

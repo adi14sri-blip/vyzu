@@ -27,6 +27,7 @@ import { CreateSheet } from "../src/features/CreateSheet";
 import { HubScreen } from "../src/features/HubScreen";
 import { InboxProfileScreen } from "../src/features/InboxProfileScreen";
 import { SettingsScreen } from "../src/features/SettingsScreen";
+import { ComingNextScreen, MORE_SECTIONS, type MoreSectionDefinition, type MoreSectionName } from "../src/features/ComingNextScreen";
 import { usePreferences } from "../src/services/preferences";
 import { firebaseAuth, reload as reloadFirebaseUser, signOut as signOutFirebaseUser } from "../src/services/firebase-auth";
 import {
@@ -47,14 +48,21 @@ import { bindVaultFirebaseUid, readActiveVault, type StoredIdentity } from "../s
 import { colors, radius, spacing } from "../src/theme/tokens";
 import { webShellStyle, webVerticalScrollStyle } from "../src/theme/web-scroll";
 
-type Tab = "Home" | "Reels" | "Create" | "Hub" | "Inbox";
-const tabs: Array<{ name: Tab; icon: "home-outline" | "play-circle-outline" | "add" | "compass-outline" | "chatbubbles-outline"; activeIcon: "home" | "play-circle" | "add" | "compass" | "chatbubbles" }> = [
+type CoreTab = "Home" | "Reels" | "Create" | "Hub" | "Inbox";
+type Tab = CoreTab | MoreSectionName;
+type CoreTabDefinition = { name: CoreTab; icon: "home-outline" | "play-circle-outline" | "add" | "compass-outline" | "chatbubbles-outline"; activeIcon: "home" | "play-circle" | "add" | "compass" | "chatbubbles" };
+const tabs: CoreTabDefinition[] = [
   { name: "Home", icon: "home-outline", activeIcon: "home" },
   { name: "Reels", icon: "play-circle-outline", activeIcon: "play-circle" },
   { name: "Create", icon: "add", activeIcon: "add" },
   { name: "Hub", icon: "compass-outline", activeIcon: "compass" },
   { name: "Inbox", icon: "chatbubbles-outline", activeIcon: "chatbubbles" }
 ];
+const moreSectionNames = new Set<Tab>(MORE_SECTIONS.map((section) => section.name));
+
+function isMoreTab(value: Tab): value is MoreSectionName {
+  return moreSectionNames.has(value);
+}
 
 /** Overlays the strictly-sanitized vault identity so PN/SN is visible before the server wakes. */
 function withVaultIdentity(profile: UserProfile, identity: StoredIdentity | null): UserProfile {
@@ -85,6 +93,8 @@ export default function AppIndex() {
   const [notice, setNotice] = useState("");
   const [celebrating, setCelebrating] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const [moreExpanded, setMoreExpanded] = useState(false);
+  const [moreDrawerOpen, setMoreDrawerOpen] = useState(false);
   const [slowApi, setSlowApi] = useState(false);
   const [offline, setOffline] = useState(false);
   const { prefs } = usePreferences();
@@ -97,6 +107,12 @@ export default function AppIndex() {
   }, []);
 
   useEffect(() => subscribeSlowRequests(setSlowApi), []);
+
+  // The mobile overflow drawer is for compact viewports only. If the window
+  // grows into the desktop layout, the sidebar's inline "More" list takes over.
+  useEffect(() => {
+    if (isDesktop) setMoreDrawerOpen(false);
+  }, [isDesktop]);
 
   const visibleTabs = useMemo(
     () => tabs.filter((item) => !(item.name === "Reels" && prefs.hiddenTabs.reels) && !(item.name === "Hub" && prefs.hiddenTabs.hub)),
@@ -270,6 +286,7 @@ export default function AppIndex() {
     setOffline(false);
     setPosts([]);
     setTab("Home");
+    setMoreDrawerOpen(false);
     setPhase("auth");
     setNotice("You’ve signed out. See you soon.");
   };
@@ -305,7 +322,7 @@ export default function AppIndex() {
     );
   }
 
-  const selectTab = (next: Tab) => {
+  const selectTab = (next: CoreTab) => {
     if ((next === "Reels" && prefs.hiddenTabs.reels) || (next === "Hub" && prefs.hiddenTabs.hub)) {
       setNotice("That tab is hidden. Turn it back on in Settings → Comfort & Privacy Lab.");
       return;
@@ -319,6 +336,16 @@ export default function AppIndex() {
     setTab(next);
   };
 
+  const selectMoreTab = (next: MoreSectionName, fromDrawer: boolean) => {
+    setTab(next);
+    if (fromDrawer) setMoreDrawerOpen(false);
+  };
+
+  const openSettingsFromDrawer = () => {
+    setMoreDrawerOpen(false);
+    setSettingsOpen(true);
+  };
+
   return (
     <View style={[styles.shell, webShellStyle, { paddingTop: Math.max(insets.top, Platform.OS === "web" ? Math.min(16, height * 0.025) : 0) }]}>
       <View pointerEvents="none" style={StyleSheet.absoluteFill}>
@@ -326,20 +353,44 @@ export default function AppIndex() {
         <LinearGradient colors={["rgba(6,182,212,0.12)", "rgba(6,182,212,0.02)", "transparent"]} style={[styles.ambientCyan, isCompactViewport && { width, height: width, right: 0 }]} />
       </View>
       <View style={styles.appFrame}>
-        {isDesktop ? <SideNav tabs={visibleTabs} activeTab={tab} onSelect={selectTab} user={user} authenticated={authenticated} onSignIn={() => setPhase("auth")} onOpenSettings={() => setSettingsOpen(true)} /> : null}
+        {isDesktop ? (
+          <SideNav
+            tabs={visibleTabs}
+            activeTab={tab}
+            onSelect={selectTab}
+            moreSections={MORE_SECTIONS}
+            moreExpanded={moreExpanded}
+            onToggleMore={() => setMoreExpanded((open) => !open)}
+            onSelectMore={(next) => selectMoreTab(next, false)}
+            user={user}
+            authenticated={authenticated}
+            onSignIn={() => setPhase("auth")}
+            onOpenSettings={() => setSettingsOpen(true)}
+          />
+        ) : null}
         <View style={styles.mobileMain}>
           <View style={styles.screen}>
             {tab === "Home" ? <HomeScreen user={user} authenticated={authenticated} posts={posts} refreshing={feedLoading} onRefresh={refreshFeed} onComment={setCommentPost} onNotice={notify} onCreate={() => setCreateVisible(true)} onInbox={() => setTab("Inbox")} onOpenSettings={() => setSettingsOpen(true)} onSignIn={() => setPhase("auth")} onUserUpdate={setUser} /> : null}
             {tab === "Reels" ? <ReelsScreen onNotice={notify} authenticated={authenticated} user={user} onSignIn={() => setPhase("auth")} onCreateReel={() => { setCreateMode("Reel"); setCreateVisible(true); }} onReelsCountChange={setReelCount} onOpenSettings={() => setSettingsOpen(true)} onUserUpdate={setUser} /> : null}
             {tab === "Hub" ? <HubScreen onNotice={notify} /> : null}
             {tab === "Inbox" ? <InboxProfileScreen user={user} authenticated={authenticated} onNotice={notify} onSignOut={() => { void signOut(); }} onSignIn={() => setPhase("auth")} onOpenSettings={() => setSettingsOpen(true)} /> : null}
+            {isMoreTab(tab) ? <ComingNextScreen section={MORE_SECTIONS.find((section) => section.name === tab) ?? MORE_SECTIONS[0]!} onBack={() => setTab("Home")} /> : null}
           </View>
-          {!isDesktop ? <BottomNav tabs={visibleTabs} activeTab={tab} onSelect={selectTab} bottomInset={Math.max(insets.bottom, 4)} /> : null}
+          {!isDesktop ? <BottomNav tabs={visibleTabs} activeTab={tab} moreActive={isMoreTab(tab)} onSelect={selectTab} onMore={() => setMoreDrawerOpen(true)} bottomInset={Math.max(insets.bottom, 4)} /> : null}
         </View>
       </View>
       <SlowServerNotice visible={slowApi || offline} offline={offline} />
       {notice ? <Animated.View entering={FadeIn.duration(180)} exiting={FadeOut.duration(180)} accessibilityRole="alert" style={[styles.toast, isDesktop && styles.toastDesktop]}><Ionicons name="sparkles" size={15} color={colors.cyan} /><Text style={styles.toastText}>{notice}</Text><Pressable onPress={() => setNotice("")} hitSlop={8}><Ionicons name="close" size={15} color={colors.textMuted} /></Pressable></Animated.View> : null}
       <SettingsScreen visible={settingsOpen} onClose={() => setSettingsOpen(false)} onNotice={notify} user={user} authenticated={authenticated} />
+      <MoreDrawer
+        visible={!isDesktop && moreDrawerOpen}
+        activeTab={tab}
+        sections={MORE_SECTIONS}
+        bottomInset={insets.bottom}
+        onSelect={(next) => selectMoreTab(next, true)}
+        onOpenSettings={openSettingsFromDrawer}
+        onClose={() => setMoreDrawerOpen(false)}
+      />
       <CreateSheet visible={createVisible} authenticated={authenticated} initialMode={createMode} reelCount={reelCount} onClose={() => setCreateVisible(false)} onNotice={notify} onPublished={(post) => { setPosts((current) => [post, ...current]); if (post.kind === "VIDEO") { setReelCount((count) => count + 1); setTab("Reels"); } else { setTab("Home"); } }} onSignIn={() => setPhase("auth")} />
       <Modal visible={Boolean(commentPost)} transparent animationType="slide" onRequestClose={() => setCommentPost(null)} statusBarTranslucent>
         <KeyboardAvoidingView behavior={Platform.OS === "ios" ? "padding" : undefined} style={styles.modalOverlay}>
@@ -366,8 +417,22 @@ function SlowServerNotice({ visible, offline }: { visible: boolean; offline: boo
   );
 }
 
-function BottomNav({ tabs, activeTab, onSelect, bottomInset }: { tabs: Array<{ name: Tab; icon: "home-outline" | "play-circle-outline" | "add" | "compass-outline" | "chatbubbles-outline"; activeIcon: "home" | "play-circle" | "add" | "compass" | "chatbubbles" }>; activeTab: Tab; onSelect: (tab: Tab) => void; bottomInset: number }) {
-  const [pressed, setPressed] = useState<Tab | null>(null);
+function BottomNav({
+  tabs,
+  activeTab,
+  moreActive,
+  onSelect,
+  onMore,
+  bottomInset
+}: {
+  tabs: CoreTabDefinition[];
+  activeTab: Tab;
+  moreActive: boolean;
+  onSelect: (tab: CoreTab) => void;
+  onMore: () => void;
+  bottomInset: number;
+}) {
+  const [pressed, setPressed] = useState<CoreTab | null>(null);
   return (
     <GlassSurface intensity={36} style={StyleSheet.flatten([styles.bottomNav, { height: 68 + bottomInset, paddingBottom: bottomInset }])}>
       {tabs.map((item) => {
@@ -381,22 +446,169 @@ function BottomNav({ tabs, activeTab, onSelect, bottomInset }: { tabs: Array<{ n
           </Pressable>
         );
       })}
+      <Pressable
+        key="More"
+        onPress={onMore}
+        style={({ pressed: isPressed }) => [styles.navItem, isPressed && { opacity: 0.78 }]}
+        accessibilityRole="button"
+        accessibilityLabel="More sections"
+      >
+        <View pointerEvents="none" style={[styles.navIndicatorDot, moreActive && styles.navIndicatorActive]} />
+        <Ionicons name={moreActive ? "ellipsis-horizontal-circle" : "ellipsis-horizontal-circle-outline"} size={22} color={moreActive ? colors.violetLight : colors.textQuiet} />
+        <Text style={[styles.navLabel, moreActive && styles.navLabelActive]}>More</Text>
+      </Pressable>
     </GlassSurface>
   );
 }
 
-function SideNav({ tabs, activeTab, onSelect, user, authenticated, onSignIn, onOpenSettings }: { tabs: Array<{ name: Tab; icon: "home-outline" | "play-circle-outline" | "add" | "compass-outline" | "chatbubbles-outline"; activeIcon: "home" | "play-circle" | "add" | "compass" | "chatbubbles" }>; activeTab: Tab; onSelect: (tab: Tab) => void; user: UserProfile | null; authenticated: boolean; onSignIn: () => void; onOpenSettings: () => void }) {
+function SideNav({
+  tabs,
+  activeTab,
+  onSelect,
+  moreSections,
+  moreExpanded,
+  onToggleMore,
+  onSelectMore,
+  onOpenSettings,
+  user,
+  authenticated,
+  onSignIn
+}: {
+  tabs: CoreTabDefinition[];
+  activeTab: Tab;
+  onSelect: (tab: CoreTab) => void;
+  moreSections: MoreSectionDefinition[];
+  moreExpanded: boolean;
+  onToggleMore: () => void;
+  onSelectMore: (tab: MoreSectionName) => void;
+  onOpenSettings: () => void;
+  user: UserProfile | null;
+  authenticated: boolean;
+  onSignIn: () => void;
+}) {
+  const moreActive = isMoreTab(activeTab);
   return (
     <View style={styles.sideNav}>
       <BrandHeader subtitle="Your world, in motion." />
-      <View style={styles.sideNavItems}>{tabs.map((item) => {
-        const selected = activeTab === item.name;
-        return <Pressable key={item.name} onPress={() => onSelect(item.name)} style={[styles.sideNavItem, selected && styles.sideNavItemActive]}><Ionicons name={selected ? item.activeIcon : item.icon} size={19} color={selected ? colors.violetLight : colors.textMuted} /><Text style={[styles.sideNavText, selected && { color: colors.text }]}>{item.name}</Text>{item.name === "Create" ? <View style={styles.sideNavPlus}><Ionicons name="add" size={14} color={colors.text} /></View> : null}</Pressable>;
-      })}
-        <Pressable onPress={onOpenSettings} style={styles.sideNavItem} accessibilityLabel="Open Settings"><Ionicons name="options-outline" size={19} color={colors.textMuted} /><Text style={styles.sideNavText}>Settings</Text></Pressable>
+      <View style={styles.sideNavItems}>
+        {tabs.map((item) => {
+          const selected = activeTab === item.name;
+          return <Pressable key={item.name} onPress={() => onSelect(item.name)} style={[styles.sideNavItem, selected && styles.sideNavItemActive]} accessibilityRole="button" accessibilityState={{ selected }} accessibilityLabel={item.name}><Ionicons name={selected ? item.activeIcon : item.icon} size={19} color={selected ? colors.violetLight : colors.textMuted} /><Text style={[styles.sideNavText, selected && { color: colors.text }]}>{item.name}</Text>{item.name === "Create" ? <View style={styles.sideNavPlus}><Ionicons name="add" size={14} color={colors.text} /></View> : null}</Pressable>;
+        })}
+        <Pressable
+          onPress={onToggleMore}
+          style={[styles.sideNavItem, moreActive && !moreExpanded && styles.sideNavItemActive]}
+          accessibilityRole="button"
+          accessibilityLabel="More sections"
+          accessibilityState={{ expanded: moreExpanded }}
+        >
+          <Ionicons name={moreActive ? "ellipsis-horizontal-circle" : "ellipsis-horizontal-circle-outline"} size={19} color={moreActive ? colors.violetLight : colors.textMuted} />
+          <Text style={[styles.sideNavText, moreActive && { color: colors.text }]}>More</Text>
+          <Ionicons name={moreExpanded ? "chevron-up" : "chevron-down"} size={15} color={colors.textQuiet} style={{ marginLeft: "auto" }} />
+        </Pressable>
+        {moreExpanded ? (
+          <View style={styles.sideMoreList}>
+            {moreSections.map((item) => {
+              const selected = activeTab === item.name;
+              return (
+                <Pressable
+                  key={item.name}
+                  onPress={() => onSelectMore(item.name)}
+                  style={[styles.sideMoreItem, selected && styles.sideNavItemActive]}
+                  accessibilityRole="button"
+                  accessibilityState={{ selected }}
+                  accessibilityLabel={`${item.name}, coming next`}
+                >
+                  <Ionicons name={item.icon} size={17} color={selected ? colors.violetLight : colors.textMuted} />
+                  <Text style={[styles.sideMoreText, selected && { color: colors.text }]}>{item.name}</Text>
+                  <View style={styles.sideSoonPill}><Text style={styles.sideSoonText}>Soon</Text></View>
+                </Pressable>
+              );
+            })}
+            <View style={styles.sideMoreDivider} />
+            <Pressable onPress={onOpenSettings} style={styles.sideMoreItem} accessibilityRole="button" accessibilityLabel="Open Settings">
+              <Ionicons name="options-outline" size={17} color={colors.textMuted} />
+              <Text style={styles.sideMoreText}>Settings</Text>
+            </Pressable>
+          </View>
+        ) : null}
       </View>
       <View style={styles.sideNavBottom}><View style={styles.sidebarHint}><Ionicons name="sparkles-outline" size={16} color={colors.cyan} /><Text style={styles.sidebarHintText}>A kinder corner{`\n`}of the internet.</Text></View><Pressable onPress={authenticated ? () => onSelect("Inbox") : onSignIn} style={styles.sideProfile}><View style={styles.sideAvatar}><Text style={styles.sideAvatarText}>{user?.displayName.slice(0, 1) ?? "Y"}</Text></View><View style={{ flex: 1 }}><Text style={styles.sideUser}>{user?.displayName ?? "Explore Vyzu"}</Text><Text style={styles.sideHandle}>{authenticated ? `@${user?.username}` : "Preview mode"}</Text>{authenticated && user ? <View style={styles.sideNumber}><NumberBadge user={user} size="sm" /></View> : null}</View><Ionicons name="ellipsis-horizontal" size={17} color={colors.textMuted} /></Pressable></View>
     </View>
+  );
+}
+
+function MoreDrawer({
+  visible,
+  activeTab,
+  sections,
+  bottomInset,
+  onSelect,
+  onOpenSettings,
+  onClose
+}: {
+  visible: boolean;
+  activeTab: Tab;
+  sections: MoreSectionDefinition[];
+  bottomInset: number;
+  onSelect: (tab: MoreSectionName) => void;
+  onOpenSettings: () => void;
+  onClose: () => void;
+}) {
+  const { height } = useWindowDimensions();
+  return (
+    <Modal visible={visible} transparent animationType="slide" onRequestClose={onClose} statusBarTranslucent>
+      <View style={styles.moreOverlay}>
+        <Pressable onPress={onClose} style={StyleSheet.absoluteFill} accessibilityLabel="Dismiss more sections" />
+        <GlassSurface intensity={38} style={[styles.moreSheet, { maxHeight: Math.min(height * 0.8, 640), paddingBottom: Math.max(bottomInset, 10) + 12 }]}>
+          <View style={styles.handle} />
+          <View style={styles.moreHeader}>
+            <View style={{ flex: 1, minWidth: 0 }}>
+              <Text style={styles.moreOverline}>MORE ON VYZU</Text>
+              <Text style={styles.moreTitle}>More to explore</Text>
+              <Text style={styles.moreSubtitle}>Private rooms, thoughtful threads and real-world plans.</Text>
+            </View>
+            <Pressable accessibilityRole="button" accessibilityLabel="Close more sections" onPress={onClose} style={styles.closeButton}>
+              <Ionicons name="close" size={19} color={colors.textMuted} />
+            </Pressable>
+          </View>
+          <ScrollView style={[styles.moreScroll, webVerticalScrollStyle]} showsVerticalScrollIndicator={false} contentContainerStyle={styles.moreList}>
+            {sections.map((item) => {
+              const selected = activeTab === item.name;
+              return (
+                <Pressable
+                  key={item.name}
+                  onPress={() => onSelect(item.name)}
+                  style={[styles.moreRow, selected && styles.moreRowActive]}
+                  accessibilityRole="button"
+                  accessibilityLabel={`${item.name}, coming next`}
+                >
+                  <View style={styles.moreRowIcon}><Ionicons name={item.icon} size={20} color={colors.violetLight} /></View>
+                  <View style={{ flex: 1, minWidth: 0 }}>
+                    <View style={styles.moreRowTitleLine}>
+                      <Text style={styles.moreRowTitle}>{item.name}</Text>
+                      <View style={styles.soonBadge}><Text style={styles.soonBadgeText}>Coming next</Text></View>
+                    </View>
+                    <Text style={styles.moreRowBlurb}>{item.blurb}</Text>
+                  </View>
+                  <Ionicons name={selected ? "checkmark-circle" : "chevron-forward"} size={17} color={selected ? colors.violetLight : colors.textQuiet} />
+                </Pressable>
+              );
+            })}
+            <View style={styles.moreSeparator} />
+            <Pressable onPress={onOpenSettings} style={styles.moreRow} accessibilityRole="button" accessibilityLabel="Open Settings">
+              <View style={[styles.moreRowIcon, styles.moreRowIconCyan]}><Ionicons name="options-outline" size={20} color={colors.cyan} /></View>
+              <View style={{ flex: 1, minWidth: 0 }}>
+                <Text style={styles.moreRowTitle}>Settings</Text>
+                <Text style={styles.moreRowBlurb}>Age Gate, Data-Saver, Privacy Lab and .vyzu backup.</Text>
+              </View>
+              <Ionicons name="chevron-forward" size={17} color={colors.textQuiet} />
+            </Pressable>
+            <Text style={styles.moreFootnote}>Core tabs stay one tap away. New sections become live here one at a time, after they are built in full.</Text>
+          </ScrollView>
+        </GlassSurface>
+      </View>
+    </Modal>
   );
 }
 
@@ -418,8 +630,8 @@ const styles = StyleSheet.create({
   ambientCyan: { position: "absolute", right: 0, bottom: "8%", width: 420, height: 420, borderRadius: 210 },
   mobileMain: { flex: 1, minHeight: 0, minWidth: 0, flexDirection: "column", maxWidth: 820, width: "100%", marginHorizontal: "auto", borderLeftWidth: Platform.OS === "web" ? 1 : 0, borderRightWidth: Platform.OS === "web" ? 1 : 0, borderColor: colors.border, backgroundColor: "transparent", overflow: "hidden" },
   screen: { flex: 1, minHeight: 0, overflow: "hidden" },
-  bottomNav: { flexShrink: 0, height: 68, marginHorizontal: 8, marginBottom: 5, borderRadius: 22, flexDirection: "row", alignItems: "center", paddingHorizontal: 5, paddingTop: 6 },
-  navItem: { flex: 1, minWidth: 0, height: 48, alignItems: "center", justifyContent: "center", gap: 3 },
+  bottomNav: { flexShrink: 0, height: 68, marginHorizontal: 8, marginBottom: 5, borderRadius: 22, flexDirection: "row", alignItems: "center", paddingHorizontal: 4, paddingTop: 6 },
+  navItem: { flex: 1, minWidth: 0, height: 48, alignItems: "center", justifyContent: "center", gap: 2 },
   navLabel: { color: colors.textQuiet, fontSize: 8, fontWeight: "600" },
   navLabelActive: { color: colors.text, fontWeight: "700" },
   createTab: { width: 35, height: 31, borderRadius: 11, alignItems: "center", justifyContent: "center", marginTop: -4, shadowColor: colors.violet, shadowOpacity: 0.35, shadowRadius: 9, shadowOffset: { width: 0, height: 3 } },
@@ -427,12 +639,18 @@ const styles = StyleSheet.create({
   navIndicatorDot: { position: "absolute", top: -7, width: 18, height: 2, borderRadius: 2, backgroundColor: colors.violetLight, opacity: 0 },
   navIndicatorActive: { opacity: 1 },
   sideNav: { width: 245, minHeight: 0, paddingHorizontal: 22, paddingVertical: 24, borderRightWidth: 1, borderColor: colors.border, ...(webVerticalScrollStyle ?? {}) },
-  sideNavItems: { gap: 7, marginTop: 42 },
-  sideNavItem: { flexDirection: "row", alignItems: "center", gap: 14, minHeight: 48, borderRadius: 15, paddingHorizontal: 13 },
+  sideNavItems: { gap: 6, marginTop: 34 },
+  sideNavItem: { flexDirection: "row", alignItems: "center", gap: 14, minHeight: 46, borderRadius: 15, paddingHorizontal: 13 },
   sideNavItemActive: { backgroundColor: "rgba(124,58,237,0.13)", borderWidth: 1, borderColor: "rgba(167,139,250,0.14)" },
   sideNavText: { color: colors.textMuted, fontSize: 13, fontWeight: "600" },
   sideNavPlus: { marginLeft: "auto", width: 25, height: 25, borderRadius: 8, alignItems: "center", justifyContent: "center", backgroundColor: colors.violet },
-  sideNavBottom: { marginTop: "auto" },
+  sideMoreList: { gap: 2, marginTop: 2, marginLeft: 13, paddingLeft: 13, borderLeftWidth: 1, borderColor: colors.border },
+  sideMoreItem: { flexDirection: "row", alignItems: "center", gap: 10, minHeight: 39, borderRadius: 12, paddingHorizontal: 10 },
+  sideMoreText: { color: colors.textMuted, fontSize: 12, fontWeight: "600" },
+  sideSoonPill: { marginLeft: "auto", paddingHorizontal: 6, paddingVertical: 3, borderRadius: radius.pill, backgroundColor: "rgba(251,191,36,0.09)", borderWidth: 1, borderColor: "rgba(251,191,36,0.18)" },
+  sideSoonText: { color: colors.amber, fontSize: 7.5, fontWeight: "800", letterSpacing: 0.2 },
+  sideMoreDivider: { height: 1, backgroundColor: colors.border, marginVertical: 4, marginRight: 8 },
+  sideNavBottom: { marginTop: "auto", paddingTop: 14 },
   sidebarHint: { minHeight: 83, borderRadius: 17, padding: 14, backgroundColor: colors.surface, borderWidth: 1, borderColor: colors.border, flexDirection: "row", gap: 10, alignItems: "flex-start" },
   sidebarHintText: { color: colors.textMuted, fontSize: 11, lineHeight: 17 },
   sideProfile: { flexDirection: "row", alignItems: "center", gap: 10, marginTop: 16 },
@@ -443,6 +661,25 @@ const styles = StyleSheet.create({
   sideNumber: { marginTop: 5 },
   wakingPill: { position: "absolute", top: Platform.OS === "web" ? 14 : 48, alignSelf: "center", zIndex: 40, flexDirection: "row", alignItems: "center", gap: 7, height: 30, paddingHorizontal: 12, borderRadius: 99, backgroundColor: "rgba(17,17,22,0.82)", borderWidth: 1, borderColor: colors.border, shadowColor: "#000000", shadowOpacity: 0.25, shadowRadius: 8, shadowOffset: { width: 0, height: 2 } },
   wakingText: { color: colors.textMuted, fontSize: 10, fontWeight: "600", letterSpacing: 0.2 },
+  moreOverlay: { flex: 1, backgroundColor: "rgba(0,0,0,0.72)", justifyContent: "flex-end", alignItems: "center" },
+  moreSheet: { width: "100%", maxWidth: 620, borderTopLeftRadius: 28, borderTopRightRadius: 28, paddingHorizontal: 16, alignSelf: "center", backgroundColor: "rgba(17,17,22,0.90)" },
+  moreHeader: { flexDirection: "row", alignItems: "flex-start", gap: 10, marginBottom: 4 },
+  moreOverline: { color: colors.textQuiet, fontSize: 7.5, letterSpacing: 1.4, fontWeight: "800", marginBottom: 3 },
+  moreTitle: { color: colors.text, fontSize: 20, fontWeight: "800", letterSpacing: -0.4 },
+  moreSubtitle: { color: colors.textMuted, fontSize: 10, lineHeight: 15, marginTop: 4 },
+  moreScroll: { flexGrow: 0, minHeight: 0 },
+  moreList: { gap: 7, paddingTop: 8, paddingBottom: 2 },
+  moreRow: { flexDirection: "row", alignItems: "center", gap: 11, padding: 10, borderRadius: 16, backgroundColor: colors.surface, borderWidth: 1, borderColor: colors.border },
+  moreRowActive: { borderColor: "rgba(167,139,250,0.36)", backgroundColor: "rgba(124,58,237,0.10)" },
+  moreRowIcon: { width: 40, height: 40, borderRadius: 14, alignItems: "center", justifyContent: "center", backgroundColor: "rgba(124,58,237,0.14)", borderWidth: 1, borderColor: "rgba(167,139,250,0.14)" },
+  moreRowIconCyan: { backgroundColor: "rgba(6,182,212,0.10)", borderColor: "rgba(6,182,212,0.16)" },
+  moreRowTitleLine: { flexDirection: "row", alignItems: "center", gap: 7, flexWrap: "wrap" },
+  moreRowTitle: { color: colors.text, fontSize: 12, fontWeight: "800" },
+  moreRowBlurb: { color: colors.textMuted, fontSize: 9.5, lineHeight: 14, marginTop: 3 },
+  soonBadge: { paddingHorizontal: 6, paddingVertical: 3, borderRadius: radius.pill, backgroundColor: "rgba(251,191,36,0.10)", borderWidth: 1, borderColor: "rgba(251,191,36,0.22)" },
+  soonBadgeText: { color: colors.amber, fontSize: 7.5, fontWeight: "800", letterSpacing: 0.2 },
+  moreSeparator: { height: 1, backgroundColor: colors.border, marginVertical: 2, marginHorizontal: 4 },
+  moreFootnote: { color: colors.textQuiet, fontSize: 9, lineHeight: 14, textAlign: "center", marginTop: 4, paddingHorizontal: 8 },
   toast: { position: "absolute", bottom: Platform.OS === "web" ? 78 : 81, left: 15, right: 15, alignSelf: "center", maxWidth: 520, minHeight: 46, borderRadius: 15, paddingHorizontal: 13, flexDirection: "row", alignItems: "center", gap: 9, backgroundColor: "#202027", borderWidth: 1, borderColor: colors.borderStrong, shadowColor: "#000000", shadowOpacity: 0.28, shadowRadius: 12, shadowOffset: { width: 0, height: 4 }, elevation: 8 },
   toastDesktop: { bottom: 28 },
   toastText: { color: colors.text, fontSize: 10, flex: 1, lineHeight: 15 },
