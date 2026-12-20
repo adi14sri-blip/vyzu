@@ -40,6 +40,10 @@ const envSchema = z.object({
   DISCORD_REDIRECT_URI: optionalEnvUrl,
   // Public web client URL used for OAuth redirects (defaults to the Render Static Site).
   FRONTEND_URL: optionalEnvUrl,
+  // Supabase Auth (email OTP + magic link). The publishable/anon key is safe for
+  // server verification; never configure or use a service_role/secret key here.
+  SUPABASE_URL: optionalEnvUrl,
+  SUPABASE_ANON_KEY: optionalEnvString,
   S3_ENDPOINT: z.string().url().optional(),
   S3_REGION: z.string().default("us-east-1"),
   S3_BUCKET: z.string().default("vyzu-media"),

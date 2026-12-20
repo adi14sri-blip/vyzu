@@ -12,6 +12,7 @@ enum AuthProvider {
   GOOGLE
   APPLE
   DISCORD
+  SUPABASE
 }
 
 enum FollowStatus {

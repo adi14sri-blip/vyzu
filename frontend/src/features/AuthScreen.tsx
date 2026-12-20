@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import {
   Alert,
   KeyboardAvoidingView,
@@ -26,7 +26,13 @@ import Animated, {
 } from "react-native-reanimated";
 import { AppButton, BrandHeader, Field, GlassCard, Logo } from "../components/Primitives";
 import { MotionSystem } from "../motion/MotionSystem";
-import { signIn, signOut as signOutApi, signUp, storeTokens } from "../services/api";
+import { fetchMe, signIn, signInWithSupabaseSession, signOut as signOutApi, signUp, storeTokens } from "../services/api";
+import {
+  getSupabaseAuthMessage,
+  readSupabaseCallback,
+  sendSupabaseEmailOtp,
+  verifySupabaseEmailOtp
+} from "../services/supabase-auth";
 import {
   createFirebaseAccount,
   firebaseAuth,
@@ -106,6 +112,12 @@ export function AuthScreen({
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const [verificationPending, setVerificationPending] = useState(false);
+  const [otpStage, setOtpStage] = useState<"off" | "email" | "code">("off");
+  const [otpCode, setOtpCode] = useState("");
+  const [otpBusy, setOtpBusy] = useState(false);
+  const [otpCooldown, setOtpCooldown] = useState(0);
+  const [otpNotice, setOtpNotice] = useState("");
+  const callbackHandled = useRef(false);
   const { width, height } = useWindowDimensions();
   const isCompact = width < 470;
   const isTiny = width < 350;
@@ -117,7 +129,106 @@ export function AuthScreen({
   useEffect(() => {
     setError("");
     setVerificationPending(false);
+    setOtpStage("off");
+    setOtpCode("");
+    setOtpNotice("");
+    setOtpCooldown(0);
   }, [mode]);
+
+  useEffect(() => {
+    if (otpCooldown <= 0) return;
+    const timer = setTimeout(() => setOtpCooldown((seconds) => Math.max(0, seconds - 1)), 1000);
+    return () => clearTimeout(timer);
+  }, [otpCooldown]);
+
+  const exchangeSupabaseToken = async (accessToken: string, hints?: { name?: string; username?: string }) => {
+    const session = await signInWithSupabaseSession({
+      accessToken,
+      name: hints?.name?.trim() || undefined,
+      username: hints?.username?.trim() || undefined
+    });
+    await storeTokens(session);
+    const refreshed = await fetchMe().catch(() => null);
+    const result = refreshed ? { ...session, user: refreshed.user } : session;
+    if (Platform.OS !== "web") await Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
+    await onAuthenticated(result);
+  };
+
+  // Magic-link returns land on the root URL with the session in the hash (or
+  // query). Consume and scrub it immediately, then exchange it for a Vyzu session.
+  useEffect(() => {
+    if (callbackHandled.current) return;
+    callbackHandled.current = true;
+    const callback = readSupabaseCallback();
+    if (callback.error) {
+      setError(callback.error === "access_denied" ? "That sign-in link was cancelled. Request a new one." : callback.error);
+      return;
+    }
+    const token = callback.accessToken;
+    if (!token) return;
+    setOtpStage("off");
+    setOtpBusy(true);
+    setError("");
+    void (async () => {
+      try {
+        await exchangeSupabaseToken(token);
+      } catch (reason) {
+        setError(getSupabaseAuthMessage(reason));
+        if (Platform.OS !== "web") await Haptics.notificationAsync(Haptics.NotificationFeedbackType.Error);
+      } finally {
+        setOtpBusy(false);
+      }
+    })();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  const sendOtp = async () => {
+    setError("");
+    setOtpNotice("");
+    const cleanEmail = email.trim().toLowerCase();
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail)) {
+      setError("Enter a valid email address.");
+      return;
+    }
+    setOtpBusy(true);
+    try {
+      await sendSupabaseEmailOtp({ email: cleanEmail, createUser: true });
+      setEmail(cleanEmail);
+      setOtpStage("code");
+      setOtpCooldown(60);
+      setOtpNotice("Check your inbox for a 6-digit code. The same email also contains a magic link you can tap instead.");
+    } catch (reason) {
+      setError(getSupabaseAuthMessage(reason));
+    } finally {
+      setOtpBusy(false);
+    }
+  };
+
+  const verifyOtp = async () => {
+    setError("");
+    if (!/^\d{6}$/.test(otpCode)) {
+      setError("Enter the 6-digit code from your email.");
+      return;
+    }
+    setOtpBusy(true);
+    try {
+      const session = await verifySupabaseEmailOtp({ email, code: otpCode });
+      await exchangeSupabaseToken(session.accessToken, { name: displayName, username });
+    } catch (reason) {
+      setError(getSupabaseAuthMessage(reason));
+      if (Platform.OS !== "web") await Haptics.notificationAsync(Haptics.NotificationFeedbackType.Error);
+    } finally {
+      setOtpBusy(false);
+    }
+  };
+
+  const exitOtp = () => {
+    setOtpStage("off");
+    setOtpCode("");
+    setOtpNotice("");
+    setError("");
+    setOtpCooldown(0);
+  };
 
   const submit = async () => {
     setError("");
@@ -280,40 +391,121 @@ export function AuthScreen({
                       <Text style={styles.privacyHint}>Your @username is your public identity everywhere. Phone number stays private unless you choose to share it.</Text>
                     </>
                   ) : null}
-                  <Field label="Email address" icon={<Ionicons name="mail-outline" size={17} color={colors.textMuted} />} value={email} onChangeText={setEmail} keyboardType="email-address" textContentType="emailAddress" autoComplete="email" />
-                  <View>
-                    <Field label="Password" icon={<Ionicons name="lock-closed-outline" size={17} color={colors.textMuted} />} value={password} onChangeText={setPassword} secureTextEntry={!showPassword} textContentType={mode === "signup" ? "newPassword" : "password"} autoComplete={mode === "signup" ? "new-password" : "current-password"} />
-                    <Pressable onPress={() => setShowPassword((value) => !value)} hitSlop={12} style={styles.eyeToggle} accessibilityLabel={showPassword ? "Hide password" : "Show password"}>
-                      <Ionicons name={showPassword ? "eye-off-outline" : "eye-outline"} size={18} color={colors.textMuted} />
-                    </Pressable>
-                  </View>
-                  {mode === "signup" && password.length ? (
-                    <View style={styles.strengthWrap}>
-                      <View style={styles.strengthBars}>{[0, 1, 2, 3].map((step) => <View key={step} style={[styles.strengthBar, step < strength && { backgroundColor: strength < 2 ? colors.rose : strength < 4 ? colors.amber : colors.green }]} />)}</View>
-                      <Text style={styles.strengthText}>{strength < 2 ? "A little more strength" : strength < 4 ? "Getting stronger" : "Strong password"}</Text>
-                    </View>
+                  {otpStage === "code" ? (
+                    <>
+                      <View style={styles.otpSentRow}>
+                        <View style={styles.otpSentIcon}><Ionicons name="mail-unread-outline" size={17} color={colors.violetLight} /></View>
+                        <View style={styles.otpSentCopy}>
+                          <Text style={styles.otpSentLabel}>Code sent to</Text>
+                          <Text style={styles.otpSentEmail}>{email}</Text>
+                        </View>
+                      </View>
+                      <Field
+                        label="6-digit code"
+                        icon={<Ionicons name="keypad-outline" size={17} color={colors.textMuted} />}
+                        value={otpCode}
+                        onChangeText={(value) => setOtpCode(value.replace(/\D/g, "").slice(0, 6))}
+                        keyboardType="number-pad"
+                        inputMode="numeric"
+                        maxLength={6}
+                        textContentType="oneTimeCode"
+                        autoComplete="one-time-code"
+                      />
+                      <Text style={styles.otpHint}>Paste the 6-digit code from the email — or tap the magic link in the same email to sign in automatically.</Text>
+                    </>
+                  ) : (
+                    <Field label="Email address" icon={<Ionicons name="mail-outline" size={17} color={colors.textMuted} />} value={email} onChangeText={setEmail} keyboardType="email-address" textContentType="emailAddress" autoComplete="email" />
+                  )}
+                  {otpStage === "off" ? (
+                    <>
+                      <View>
+                        <Field label="Password" icon={<Ionicons name="lock-closed-outline" size={17} color={colors.textMuted} />} value={password} onChangeText={setPassword} secureTextEntry={!showPassword} textContentType={mode === "signup" ? "newPassword" : "password"} autoComplete={mode === "signup" ? "new-password" : "current-password"} />
+                        <Pressable onPress={() => setShowPassword((value) => !value)} hitSlop={12} style={styles.eyeToggle} accessibilityLabel={showPassword ? "Hide password" : "Show password"}>
+                          <Ionicons name={showPassword ? "eye-off-outline" : "eye-outline"} size={18} color={colors.textMuted} />
+                        </Pressable>
+                      </View>
+                      {mode === "signup" && password.length ? (
+                        <View style={styles.strengthWrap}>
+                          <View style={styles.strengthBars}>{[0, 1, 2, 3].map((step) => <View key={step} style={[styles.strengthBar, step < strength && { backgroundColor: strength < 2 ? colors.rose : strength < 4 ? colors.amber : colors.green }]} />)}</View>
+                          <Text style={styles.strengthText}>{strength < 2 ? "A little more strength" : strength < 4 ? "Getting stronger" : "Strong password"}</Text>
+                        </View>
+                      ) : null}
+                    </>
                   ) : null}
                 </View>
-                {mode === "signin" ? <Pressable onPress={() => Alert.alert("Reset password", "Password recovery is not available until email delivery is configured.")} style={styles.forgotButton}><Text style={styles.forgotText}>Forgot password?</Text></Pressable> : null}
+                {otpStage === "off" && mode === "signin" ? <Pressable onPress={() => Alert.alert("Reset password", "Password recovery is not available until email delivery is configured.")} style={styles.forgotButton}><Text style={styles.forgotText}>Forgot password?</Text></Pressable> : null}
+                {otpBusy && otpStage === "off" ? <View style={styles.otpNoticeBox}><Ionicons name="sync-outline" size={16} color={colors.cyan} /><Text style={styles.otpNoticeText}>Signing you in from your email link…</Text></View> : null}
+                {otpNotice && otpStage !== "off" ? <View style={styles.otpNoticeBox}><Ionicons name="mail-outline" size={16} color={colors.cyan} /><Text style={styles.otpNoticeText}>{otpNotice}</Text></View> : null}
                 {error ? <View accessibilityRole="alert" style={styles.errorBox}><Ionicons name="alert-circle-outline" size={17} color={colors.rose} /><Text style={styles.errorText}>{error}</Text></View> : null}
-                {verificationPending ? (
-                  <View style={styles.verificationActions}>
-                    <AppButton title="I've verified my email" onPress={() => void verifyEmail()} loading={busy} icon={<Ionicons name="checkmark-circle-outline" size={17} color="#FFFFFF" />} />
-                    <AppButton title="Resend verification email" variant="outline" onPress={() => void resendVerification()} disabled={busy} />
-                  </View>
+                {otpStage === "off" ? (
+                  <>
+                    {verificationPending ? (
+                      <View style={styles.verificationActions}>
+                        <AppButton title="I've verified my email" onPress={() => void verifyEmail()} loading={busy} icon={<Ionicons name="checkmark-circle-outline" size={17} color="#FFFFFF" />} />
+                        <AppButton title="Resend verification email" variant="outline" onPress={() => void resendVerification()} disabled={busy} />
+                      </View>
+                    ) : (
+                      <AppButton title={mode === "signin" ? "Sign in" : "Create account"} onPress={submit} loading={busy} disabled={!email || !password || (mode === "signup" && (!username || !displayName))} icon={<Ionicons name="arrow-forward" size={17} color="#FFFFFF" />} />
+                    )}
+                    <View style={styles.orRow}><View style={styles.orRule} /><Text style={styles.orText}>OR CONTINUE WITH</Text><View style={styles.orRule} /></View>
+                    <View style={[styles.providerRow, isTiny && styles.providerRowTiny]}>
+                      <AppButton title="Google" variant="outline" onPress={() => notConfigured("Google")} icon={<Text style={styles.googleG}>G</Text>} style={isTiny ? styles.providerButtonTiny : { flex: 1 }} />
+                      <AppButton title="Apple" variant="outline" onPress={() => notConfigured("Apple")} icon={<Ionicons name="logo-apple" size={17} color={colors.text} />} style={isTiny ? styles.providerButtonTiny : { flex: 1 }} />
+                    </View>
+                    <AppButton
+                      title="Continue with email code"
+                      variant="outline"
+                      onPress={() => { setOtpStage("email"); setError(""); setOtpNotice(""); }}
+                      icon={<Ionicons name="mail-unread-outline" size={17} color={colors.violetLight} />}
+                      style={styles.emailOtpButton}
+                    />
+                    <Text style={styles.emailOtpHint}>We’ll email a 6-digit code and a magic link. No password needed.</Text>
+                    <Pressable onPress={() => notConfigured("Phone OTP")} style={styles.phoneButton}>
+                      <Ionicons name="phone-portrait-outline" size={15} color={colors.violetLight} />
+                      <Text style={styles.phoneButtonText}>Continue with phone</Text>
+                      <Ionicons name="chevron-forward" size={14} color={colors.textQuiet} />
+                    </Pressable>
+                  </>
+                ) : otpStage === "email" ? (
+                  <>
+                    <AppButton
+                      title="Email me a 6-digit code"
+                      onPress={() => void sendOtp()}
+                      loading={otpBusy}
+                      disabled={!email.trim()}
+                      icon={<Ionicons name="paper-plane-outline" size={17} color="#FFFFFF" />}
+                    />
+                    <Text style={styles.otpHint}>On Create Account, this email becomes your new Vyzu account. On Sign in, we’ll link it to your existing account.</Text>
+                    <Pressable onPress={exitOtp} style={styles.otpBackButton}>
+                      <Ionicons name="arrow-back" size={14} color={colors.textMuted} />
+                      <Text style={styles.otpBackText}>Use password instead</Text>
+                    </Pressable>
+                  </>
                 ) : (
-                  <AppButton title={mode === "signin" ? "Sign in" : "Create account"} onPress={submit} loading={busy} disabled={!email || !password || (mode === "signup" && (!username || !displayName))} icon={<Ionicons name="arrow-forward" size={17} color="#FFFFFF" />} />
+                  <>
+                    <AppButton
+                      title="Verify & continue"
+                      onPress={() => void verifyOtp()}
+                      loading={otpBusy}
+                      disabled={otpCode.length !== 6}
+                      icon={<Ionicons name="shield-checkmark-outline" size={17} color="#FFFFFF" />}
+                    />
+                    <View style={styles.resendRow}>
+                      <Pressable disabled={otpCooldown > 0 || otpBusy} onPress={() => void sendOtp()}>
+                        <Text style={[styles.resendText, otpCooldown > 0 && styles.resendTextDisabled]}>
+                          {otpCooldown > 0 ? `Resend code in ${otpCooldown}s` : "Resend code"}
+                        </Text>
+                      </Pressable>
+                      <Pressable disabled={otpBusy} onPress={() => { setOtpStage("email"); setOtpCode(""); setError(""); setOtpNotice(""); }}>
+                        <Text style={styles.resendText}>Change email</Text>
+                      </Pressable>
+                    </View>
+                    <Pressable onPress={exitOtp} style={styles.otpBackButton}>
+                      <Ionicons name="arrow-back" size={14} color={colors.textMuted} />
+                      <Text style={styles.otpBackText}>Use password instead</Text>
+                    </Pressable>
+                  </>
                 )}
-                <View style={styles.orRow}><View style={styles.orRule} /><Text style={styles.orText}>OR CONTINUE WITH</Text><View style={styles.orRule} /></View>
-                <View style={[styles.providerRow, isTiny && styles.providerRowTiny]}>
-                  <AppButton title="Google" variant="outline" onPress={() => notConfigured("Google")} icon={<Text style={styles.googleG}>G</Text>} style={isTiny ? styles.providerButtonTiny : { flex: 1 }} />
-                  <AppButton title="Apple" variant="outline" onPress={() => notConfigured("Apple")} icon={<Ionicons name="logo-apple" size={17} color={colors.text} />} style={isTiny ? styles.providerButtonTiny : { flex: 1 }} />
-                </View>
-                <Pressable onPress={() => notConfigured("Phone OTP")} style={styles.phoneButton}>
-                  <Ionicons name="phone-portrait-outline" size={15} color={colors.violetLight} />
-                  <Text style={styles.phoneButtonText}>Continue with phone</Text>
-                  <Ionicons name="chevron-forward" size={14} color={colors.textQuiet} />
-                </Pressable>
                 <Text style={styles.legal}>By continuing, you agree to our <Text style={styles.legalLink}>Terms</Text> and <Text style={styles.legalLink}>Privacy Policy</Text>.</Text>
               </GlassCard>
               <AppButton title="Explore the preview" variant="ghost" onPress={onPreview} icon={<Ionicons name="sparkles-outline" size={17} color={colors.violetLight} />} style={styles.previewButton} />
@@ -404,6 +596,21 @@ const styles = StyleSheet.create({
   strengthText: { color: colors.textQuiet, fontSize: 10 },
   forgotButton: { alignSelf: "flex-end", marginTop: 11, marginBottom: 15 },
   forgotText: { color: colors.violetLight, fontSize: 11, fontWeight: "600" },
+  otpSentRow: { flexDirection: "row", alignItems: "center", gap: 10, padding: 11, borderRadius: 12, backgroundColor: "rgba(124,58,237,0.09)", borderWidth: 1, borderColor: "rgba(167,139,250,0.2)" },
+  otpSentIcon: { width: 32, height: 32, borderRadius: 10, alignItems: "center", justifyContent: "center", backgroundColor: "rgba(124,58,237,0.16)" },
+  otpSentCopy: { flex: 1, minWidth: 0 },
+  otpSentLabel: { color: colors.textQuiet, fontSize: 9, fontWeight: "700", letterSpacing: 0.6, textTransform: "uppercase" },
+  otpSentEmail: { color: colors.text, fontSize: 12, fontWeight: "600", marginTop: 2 },
+  otpHint: { color: colors.textQuiet, fontSize: 10, lineHeight: 15, paddingHorizontal: 2 },
+  otpNoticeBox: { flexDirection: "row", alignItems: "center", gap: 8, padding: 11, borderRadius: 12, backgroundColor: "rgba(6,182,212,0.08)", borderWidth: 1, borderColor: "rgba(6,182,212,0.2)", marginTop: 12 },
+  otpNoticeText: { color: colors.textMuted, fontSize: 10.5, flex: 1, lineHeight: 15 },
+  otpBackButton: { flexDirection: "row", alignItems: "center", justifyContent: "center", gap: 6, marginTop: 13, paddingVertical: 4 },
+  otpBackText: { color: colors.textMuted, fontSize: 11, fontWeight: "600" },
+  emailOtpButton: { marginTop: 12 },
+  emailOtpHint: { color: colors.textQuiet, fontSize: 9.5, lineHeight: 14, textAlign: "center", marginTop: 7 },
+  resendRow: { flexDirection: "row", alignItems: "center", justifyContent: "space-between", marginTop: 14, paddingHorizontal: 2 },
+  resendText: { color: colors.violetLight, fontSize: 11, fontWeight: "600" },
+  resendTextDisabled: { color: colors.textQuiet },
   errorBox: { flexDirection: "row", alignItems: "center", gap: 8, padding: 11, borderRadius: 12, backgroundColor: "rgba(251,113,133,0.09)", borderWidth: 1, borderColor: "rgba(251,113,133,0.2)", marginVertical: 12 },
   errorText: { color: "#FDA4AF", fontSize: 11, flex: 1, lineHeight: 16 },
   verificationActions: { gap: 8 },

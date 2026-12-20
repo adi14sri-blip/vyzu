@@ -8,6 +8,7 @@ import { HttpError } from "../errors";
 import { generateOtpCode, hashOtp, sendEmailOtp, verifyOtpHash } from "../otp.service";
 import { redisRateLimit } from "../rate-limit";
 import { redis } from "../redis";
+import { resolveSupabaseUser, verifySupabaseAccessToken } from "../supabase-auth.service";
 
 export const authRouter = Router();
 authRouter.use(redisRateLimit({ windowMs: 60_000, limit: 30, namespace: "auth" }));
@@ -31,6 +32,13 @@ const emailOtpRequestSchema = z.object({
 });
 const emailOtpVerifySchema = emailOtpRequestSchema.extend({
   code: z.string().regex(/^\d{6}$/)
+});
+const supabaseSessionSchema = z.object({
+  accessToken: z.string().trim().min(16).max(8192),
+  // Optional first-time sign-up hints. Email and Supabase user id always come
+  // from the verified Supabase response, never from this request body.
+  name: z.string().trim().min(1).max(80).optional(),
+  username: z.string().trim().min(3).max(30).regex(/^[a-zA-Z0-9._]+$/).optional()
 });
 const emailOtpPurpose = "SIGN_IN_EMAIL";
 const emailOtpMessage = "If an account exists for that email, a sign-in code will be sent.";
@@ -137,6 +145,22 @@ authRouter.post("/otp/email/verify", async (request, response) => {
     where: { provider_providerSubject: { provider: AuthProvider.EMAIL, providerSubject: email } },
     create: { userId: user.id, provider: AuthProvider.EMAIL, providerSubject: email, verifiedAt: new Date() },
     update: { verifiedAt: new Date() }
+  });
+  response.json({ user, ...await createSession(user) });
+});
+
+/**
+ * Exchanges a Supabase email OTP / magic-link access token for a normal Vyzu
+ * session. The token is verified server-side against Supabase before any
+ * account is linked or created. Access tokens and OTP codes are never logged.
+ */
+authRouter.post("/supabase/session", credentialLimiter, async (request, response) => {
+  const input = supabaseSessionSchema.parse(request.body);
+  const supabaseUser = await verifySupabaseAccessToken(input.accessToken);
+  const user = await resolveSupabaseUser({
+    supabaseUser,
+    ...(input.name ? { name: input.name } : {}),
+    ...(input.username ? { username: input.username } : {})
   });
   response.json({ user, ...await createSession(user) });
 });

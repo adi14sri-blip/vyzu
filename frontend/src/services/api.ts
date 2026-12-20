@@ -598,6 +598,16 @@ export async function signUp(input: { username: string; displayName: string; ema
   return result;
 }
 
+/** Exchanges a server-verified Supabase access token for a normal Vyzu session. */
+export async function signInWithSupabaseSession(input: { accessToken: string; name?: string; username?: string }) {
+  const result = await request<AuthResult>("/auth/supabase/session", {
+    method: "POST",
+    body: JSON.stringify(input)
+  }, false);
+  await safelyMirror(() => mirrorProfile(result.user));
+  return result;
+}
+
 export async function fetchFeed() {
   return request<{ items: FeedPost[]; nextCursor: string | null }>("/feed");
 }
