@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   Alert,
   KeyboardAvoidingView,
@@ -15,6 +15,7 @@ import { FirebaseError } from "firebase/app";
 import { LinearGradient } from "expo-linear-gradient";
 import * as Haptics from "expo-haptics";
 import Animated, {
+  FadeIn,
   FadeInDown,
   FadeInUp,
   useAnimatedStyle,
@@ -43,8 +44,17 @@ import {
   signInFirebaseAccount
 } from "../services/firebase-auth";
 import { colors, radius, spacing } from "../theme/tokens";
+import { webShellStyle, webVerticalScrollStyle } from "../theme/web-scroll";
 
 type AuthMode = "signin" | "signup";
+
+// Stable icon elements keep memoized Field siblings from re-rendering on every
+// keystroke in another input.
+const NAME_ICON = <Ionicons name="person-outline" size={17} color={colors.textMuted} />;
+const USERNAME_ICON = <Text style={{ color: colors.textMuted, fontWeight: "700" }}>@</Text>;
+const EMAIL_ICON = <Ionicons name="mail-outline" size={17} color={colors.textMuted} />;
+const PASSWORD_ICON = <Ionicons name="lock-closed-outline" size={17} color={colors.textMuted} />;
+const OTP_ICON = <Ionicons name="keypad-outline" size={17} color={colors.textMuted} />;
 
 export function SplashScreen() {
   const logoScale = useSharedValue(0.6);
@@ -96,10 +106,80 @@ export function SplashScreen() {
   );
 }
 
-export function AuthScreen({
+function showProviderUnavailable(provider: string) {
+  const message = provider === "Phone OTP"
+    ? "Phone OTP is not connected yet. Expo Go needs a reCAPTCHA verifier, and real SMS may incur charges."
+    : "This provider needs additional setup before it can securely sign you in.";
+  Alert.alert(`${provider} sign-in`, message);
+}
+
+const AuthCardBrand = memo(function AuthCardBrand({ mode, isCompact }: { mode: AuthMode; isCompact: boolean }) {
+  return (
+    <View style={styles.authCardBrand}>
+      {isCompact ? <Logo size={58} /> : null}
+      {isCompact ? <Text style={styles.cardBrandName}>Vyzu</Text> : <Text style={styles.cardEyebrow}>YOU BELONG HERE</Text>}
+      <Text style={styles.cardHeadline}>{mode === "signin" ? "Welcome back" : "Find your people"}</Text>
+      <Text style={styles.cardSubhead}>{mode === "signin" ? "Pick up right where you left off." : "A new page starts with a hello."}</Text>
+    </View>
+  );
+});
+
+const AuthModeSwitch = memo(function AuthModeSwitch({
+  mode,
+  onSignin,
+  onSignup
+}: {
+  mode: AuthMode;
+  onSignin: () => void;
+  onSignup: () => void;
+}) {
+  return (
+    <View style={styles.authModeSwitch}>
+      <Pressable onPress={onSignin} style={[styles.modeButton, mode === "signin" && styles.modeButtonActive]}><Text style={[styles.modeText, mode === "signin" && styles.modeTextActive]}>Sign in</Text></Pressable>
+      <Pressable onPress={onSignup} style={[styles.modeButton, mode === "signup" && styles.modeButtonActive]}><Text style={[styles.modeText, mode === "signup" && styles.modeTextActive]}>Create account</Text></Pressable>
+    </View>
+  );
+});
+
+const AuthAlternativeSignins = memo(function AuthAlternativeSignins({
+  isTiny,
+  onStartOtp
+}: {
+  isTiny: boolean;
+  onStartOtp: () => void;
+}) {
+  return (
+    <>
+      <View style={styles.orRow}><View style={styles.orRule} /><Text style={styles.orText}>OR CONTINUE WITH</Text><View style={styles.orRule} /></View>
+      <View style={[styles.providerRow, isTiny && styles.providerRowTiny]}>
+        <AppButton title="Google" variant="outline" onPress={() => showProviderUnavailable("Google")} icon={<Text style={styles.googleG}>G</Text>} style={isTiny ? styles.providerButtonTiny : { flex: 1 }} />
+        <AppButton title="Apple" variant="outline" onPress={() => showProviderUnavailable("Apple")} icon={<Ionicons name="logo-apple" size={17} color={colors.text} />} style={isTiny ? styles.providerButtonTiny : { flex: 1 }} />
+      </View>
+      <AppButton
+        title="Continue with email code"
+        variant="outline"
+        onPress={onStartOtp}
+        icon={<Ionicons name="mail-unread-outline" size={17} color={colors.violetLight} />}
+        style={styles.emailOtpButton}
+      />
+      <Text style={styles.emailOtpHint}>We’ll email a 6-digit code and a magic link. No password needed.</Text>
+      <Pressable onPress={() => showProviderUnavailable("Phone OTP")} style={styles.phoneButton}>
+        <Ionicons name="phone-portrait-outline" size={15} color={colors.violetLight} />
+        <Text style={styles.phoneButtonText}>Continue with phone</Text>
+        <Ionicons name="chevron-forward" size={14} color={colors.textQuiet} />
+      </Pressable>
+    </>
+  );
+});
+
+const AuthCardPanel = memo(function AuthCardPanel({
+  isCompact,
+  isTiny,
   onPreview,
   onAuthenticated
 }: {
+  isCompact: boolean;
+  isTiny: boolean;
   onPreview: () => void;
   onAuthenticated: (result: Awaited<ReturnType<typeof signIn>>) => void | Promise<void>;
 }) {
@@ -118,9 +198,12 @@ export function AuthScreen({
   const [otpCooldown, setOtpCooldown] = useState(0);
   const [otpNotice, setOtpNotice] = useState("");
   const callbackHandled = useRef(false);
-  const { width, height } = useWindowDimensions();
-  const isCompact = width < 470;
-  const isTiny = width < 350;
+  const updateOtpCode = useCallback((value: string) => {
+    setOtpCode(value.replace(/\D/g, "").slice(0, 6));
+  }, []);
+  const selectSignin = useCallback(() => setMode("signin"), []);
+  const selectSignup = useCallback(() => setMode("signup"), []);
+  const toggleShowPassword = useCallback(() => setShowPassword((value) => !value), []);
   const strength = useMemo(() => {
     const checks = [password.length >= 10, /[a-z]/.test(password) && /[A-Z]/.test(password), /\d/.test(password), /[^A-Za-z0-9]/.test(password)];
     return checks.filter(Boolean).length;
@@ -331,61 +414,26 @@ export function AuthScreen({
     }
   };
 
-  const notConfigured = (provider: string) => {
-    const message = provider === "Phone OTP"
-      ? "Phone OTP is not connected yet. Expo Go needs a reCAPTCHA verifier, and real SMS may incur charges."
-      : "This provider needs additional setup before it can securely sign you in.";
-    Alert.alert(`${provider} sign-in`, message);
-  };
+  const startOtp = useCallback(() => {
+    setOtpStage("email");
+    setError("");
+    setOtpNotice("");
+  }, []);
 
   return (
-    <View style={styles.authRoot}>
-      <LinearGradient colors={["#09090B", "#100D18", "#09090B"]} style={StyleSheet.absoluteFill} />
-      <View pointerEvents="none" style={[styles.authGlow, styles.authGlowTop]} />
-      <View pointerEvents="none" style={[styles.authGlow, styles.authGlowSide]} />
-      <View pointerEvents="none" style={styles.floatingSparkOne} />
-      <View pointerEvents="none" style={styles.floatingSparkTwo} />
-      <KeyboardAvoidingView style={styles.authKeyboard} behavior={Platform.OS === "ios" ? "padding" : undefined}>
-        <ScrollView contentContainerStyle={[styles.authScroll, isCompact && styles.authScrollCompact, { paddingHorizontal: isTiny ? 12 : isCompact ? 18 : 36, paddingTop: Math.min(isCompact ? 28 : 30, height * 0.05) }]} keyboardShouldPersistTaps="handled">
-          <View style={[styles.authMain, !isCompact && styles.authMainWide]}>
-            {!isCompact ? (
-              <Animated.View entering={FadeInDown.duration(600)} style={styles.authStory}>
-                <BrandHeader subtitle="Social, with room for all of you." />
-                <View style={styles.authHeroCopy}>
-                  <View style={styles.heroEyebrowRow}><View style={styles.liveDot} /><Text style={styles.heroEyebrow}>A new kind of social</Text></View>
-                  <Text style={styles.heroTitle}>Your people.{`\n`}Your <Text style={styles.heroAccent}>kind</Text> of loud.</Text>
-                  <Text style={styles.heroDescription}>Share the little things, find your next big thing, and feel a little closer to the people who make you, you.</Text>
-                </View>
-                <View style={styles.creatorFloatCard}>
-                  <LinearGradient colors={["rgba(124,58,237,0.2)", "rgba(6,182,212,0.12)"]} style={StyleSheet.absoluteFill} />
-                  <View style={styles.floatCardTop}><View style={styles.floatAvatar}><Text style={styles.floatAvatarText}>M</Text></View><View style={{ flex: 1 }}><Text style={styles.floatName}>maya.creates <Text style={{ color: colors.cyan }}>✦</Text></Text><Text style={styles.floatMeta}>making a little magic</Text></View><Ionicons name="sparkles" size={18} color={colors.violetLight} /></View>
-                  <View style={styles.floatArtwork}><View style={styles.artShapeOne} /><View style={styles.artShapeTwo} /><Text style={styles.artworkText}>MAKE{`\n`}ROOM{`\n`}FOR JOY</Text></View>
-                  <View style={styles.floatCardBottom}><Text style={styles.floatMeta}>♡  2.4k</Text><Text style={styles.floatMeta}>✦  your kind of people</Text></View>
-                </View>
-                <View style={styles.authSocialProof}><View style={styles.proofFaces}><View style={[styles.proofFace, { backgroundColor: "#7C3AED" }]} /><View style={[styles.proofFace, { backgroundColor: "#0891B2" }]} /><View style={[styles.proofFace, { backgroundColor: "#DB2777" }]} /><View style={[styles.proofFace, { backgroundColor: "#059669" }]} /></View><Text style={styles.proofText}>A softer corner of the internet.</Text></View>
-              </Animated.View>
-            ) : null}
-            <Animated.View entering={FadeInUp.duration(500)} style={[styles.authCardWrap, !isCompact && styles.authCardWrapWide]}>
+    <Animated.View entering={FadeInUp.duration(400)} style={[styles.authCardWrap, !isCompact && styles.authCardWrapWide]}>
               <GlassCard style={StyleSheet.flatten([styles.authCard, isTiny && styles.authCardTiny])}>
-                <View style={styles.authCardBrand}>
-                  {isCompact ? <Logo size={58} /> : null}
-                  {isCompact ? <Text style={styles.cardBrandName}>Vyzu</Text> : <Text style={styles.cardEyebrow}>YOU BELONG HERE</Text>}
-                  <Text style={styles.cardHeadline}>{mode === "signin" ? "Welcome back" : "Find your people"}</Text>
-                  <Text style={styles.cardSubhead}>{mode === "signin" ? "Pick up right where you left off." : "A new page starts with a hello."}</Text>
-                </View>
-                <View style={styles.authModeSwitch}>
-                  <Pressable onPress={() => setMode("signin")} style={[styles.modeButton, mode === "signin" && styles.modeButtonActive]}><Text style={[styles.modeText, mode === "signin" && styles.modeTextActive]}>Sign in</Text></Pressable>
-                  <Pressable onPress={() => setMode("signup")} style={[styles.modeButton, mode === "signup" && styles.modeButtonActive]}><Text style={[styles.modeText, mode === "signup" && styles.modeTextActive]}>Create account</Text></Pressable>
-                </View>
-                <View style={styles.fields}>
+                <AuthCardBrand mode={mode} isCompact={isCompact} />
+                <AuthModeSwitch mode={mode} onSignin={selectSignin} onSignup={selectSignup} />
+                <Animated.View key={`${mode}-${otpStage}`} entering={FadeIn.duration(160)} style={styles.fields}>
                   {mode === "signup" ? (
                     <>
                       <View style={[styles.nameRow, isCompact && styles.nameRowCompact]}>
                         <View style={styles.nameField}>
-                          <Field label="Your name" icon={<Ionicons name="person-outline" size={17} color={colors.textMuted} />} value={displayName} onChangeText={setDisplayName} textContentType="name" autoCapitalize="words" />
+                          <Field label="Your name" icon={NAME_ICON} value={displayName} onChangeText={setDisplayName} textContentType="name" autoComplete="name" autoCapitalize="words" />
                         </View>
                         <View style={styles.nameField}>
-                          <Field label="@username" icon={<Text style={styles.atSymbol}>@</Text>} value={username} onChangeText={setUsername} autoCapitalize="none" autoCorrect={false} />
+                          <Field label="@username" icon={USERNAME_ICON} value={username} onChangeText={setUsername} autoCapitalize="none" autoCorrect={false} autoComplete="username" textContentType="username" />
                         </View>
                       </View>
                       <Text style={styles.privacyHint}>Your @username is your public identity everywhere. Phone number stays private unless you choose to share it.</Text>
@@ -402,25 +450,26 @@ export function AuthScreen({
                       </View>
                       <Field
                         label="6-digit code"
-                        icon={<Ionicons name="keypad-outline" size={17} color={colors.textMuted} />}
+                        icon={OTP_ICON}
                         value={otpCode}
-                        onChangeText={(value) => setOtpCode(value.replace(/\D/g, "").slice(0, 6))}
+                        onChangeText={updateOtpCode}
                         keyboardType="number-pad"
                         inputMode="numeric"
                         maxLength={6}
                         textContentType="oneTimeCode"
                         autoComplete="one-time-code"
+                        autoCorrect={false}
                       />
                       <Text style={styles.otpHint}>Paste the 6-digit code from the email — or tap the magic link in the same email to sign in automatically.</Text>
                     </>
                   ) : (
-                    <Field label="Email address" icon={<Ionicons name="mail-outline" size={17} color={colors.textMuted} />} value={email} onChangeText={setEmail} keyboardType="email-address" textContentType="emailAddress" autoComplete="email" />
+                    <Field label="Email address" icon={EMAIL_ICON} value={email} onChangeText={setEmail} keyboardType="email-address" textContentType="emailAddress" autoComplete="email" autoCorrect={false} />
                   )}
                   {otpStage === "off" ? (
                     <>
                       <View>
-                        <Field label="Password" icon={<Ionicons name="lock-closed-outline" size={17} color={colors.textMuted} />} value={password} onChangeText={setPassword} secureTextEntry={!showPassword} textContentType={mode === "signup" ? "newPassword" : "password"} autoComplete={mode === "signup" ? "new-password" : "current-password"} />
-                        <Pressable onPress={() => setShowPassword((value) => !value)} hitSlop={12} style={styles.eyeToggle} accessibilityLabel={showPassword ? "Hide password" : "Show password"}>
+                        <Field label="Password" icon={PASSWORD_ICON} value={password} onChangeText={setPassword} secureTextEntry={!showPassword} textContentType={mode === "signup" ? "newPassword" : "password"} autoComplete={mode === "signup" ? "new-password" : "current-password"} />
+                        <Pressable onPress={toggleShowPassword} hitSlop={12} style={styles.eyeToggle} accessibilityLabel={showPassword ? "Hide password" : "Show password"}>
                           <Ionicons name={showPassword ? "eye-off-outline" : "eye-outline"} size={18} color={colors.textMuted} />
                         </Pressable>
                       </View>
@@ -432,11 +481,17 @@ export function AuthScreen({
                       ) : null}
                     </>
                   ) : null}
-                </View>
+                </Animated.View>
                 {otpStage === "off" && mode === "signin" ? <Pressable onPress={() => Alert.alert("Reset password", "Password recovery is not available until email delivery is configured.")} style={styles.forgotButton}><Text style={styles.forgotText}>Forgot password?</Text></Pressable> : null}
-                {otpBusy && otpStage === "off" ? <View style={styles.otpNoticeBox}><Ionicons name="sync-outline" size={16} color={colors.cyan} /><Text style={styles.otpNoticeText}>Signing you in from your email link…</Text></View> : null}
-                {otpNotice && otpStage !== "off" ? <View style={styles.otpNoticeBox}><Ionicons name="mail-outline" size={16} color={colors.cyan} /><Text style={styles.otpNoticeText}>{otpNotice}</Text></View> : null}
-                {error ? <View accessibilityRole="alert" style={styles.errorBox}><Ionicons name="alert-circle-outline" size={17} color={colors.rose} /><Text style={styles.errorText}>{error}</Text></View> : null}
+                <View style={styles.messageSlot}>
+                  {error ? (
+                    <View accessibilityRole="alert" style={styles.errorBox}><Ionicons name="alert-circle-outline" size={17} color={colors.rose} /><Text style={styles.errorText}>{error}</Text></View>
+                  ) : otpBusy && otpStage === "off" ? (
+                    <View style={styles.otpNoticeBox}><Ionicons name="sync-outline" size={16} color={colors.cyan} /><Text style={styles.otpNoticeText}>Signing you in from your email link…</Text></View>
+                  ) : otpNotice && otpStage !== "off" ? (
+                    <View style={styles.otpNoticeBox}><Ionicons name="mail-outline" size={16} color={colors.cyan} /><Text style={styles.otpNoticeText}>{otpNotice}</Text></View>
+                  ) : null}
+                </View>
                 {otpStage === "off" ? (
                   <>
                     {verificationPending ? (
@@ -447,24 +502,7 @@ export function AuthScreen({
                     ) : (
                       <AppButton title={mode === "signin" ? "Sign in" : "Create account"} onPress={submit} loading={busy} disabled={!email || !password || (mode === "signup" && (!username || !displayName))} icon={<Ionicons name="arrow-forward" size={17} color="#FFFFFF" />} />
                     )}
-                    <View style={styles.orRow}><View style={styles.orRule} /><Text style={styles.orText}>OR CONTINUE WITH</Text><View style={styles.orRule} /></View>
-                    <View style={[styles.providerRow, isTiny && styles.providerRowTiny]}>
-                      <AppButton title="Google" variant="outline" onPress={() => notConfigured("Google")} icon={<Text style={styles.googleG}>G</Text>} style={isTiny ? styles.providerButtonTiny : { flex: 1 }} />
-                      <AppButton title="Apple" variant="outline" onPress={() => notConfigured("Apple")} icon={<Ionicons name="logo-apple" size={17} color={colors.text} />} style={isTiny ? styles.providerButtonTiny : { flex: 1 }} />
-                    </View>
-                    <AppButton
-                      title="Continue with email code"
-                      variant="outline"
-                      onPress={() => { setOtpStage("email"); setError(""); setOtpNotice(""); }}
-                      icon={<Ionicons name="mail-unread-outline" size={17} color={colors.violetLight} />}
-                      style={styles.emailOtpButton}
-                    />
-                    <Text style={styles.emailOtpHint}>We’ll email a 6-digit code and a magic link. No password needed.</Text>
-                    <Pressable onPress={() => notConfigured("Phone OTP")} style={styles.phoneButton}>
-                      <Ionicons name="phone-portrait-outline" size={15} color={colors.violetLight} />
-                      <Text style={styles.phoneButtonText}>Continue with phone</Text>
-                      <Ionicons name="chevron-forward" size={14} color={colors.textQuiet} />
-                    </Pressable>
+                    <AuthAlternativeSignins isTiny={isTiny} onStartOtp={startOtp} />
                   </>
                 ) : otpStage === "email" ? (
                   <>
@@ -510,9 +548,82 @@ export function AuthScreen({
               </GlassCard>
               <AppButton title="Explore the preview" variant="ghost" onPress={onPreview} icon={<Ionicons name="sparkles-outline" size={17} color={colors.violetLight} />} style={styles.previewButton} />
               <Text style={styles.previewHint}>Look around with sample content · no account needed</Text>
-            </Animated.View>
+    </Animated.View>
+  );
+});
+
+const AuthBackdrop = memo(function AuthBackdrop() {
+  return (
+    <>
+      <LinearGradient colors={["#09090B", "#100D18", "#09090B"]} style={StyleSheet.absoluteFill} />
+      <View pointerEvents="none" style={[styles.authGlow, styles.authGlowTop]} />
+      <View pointerEvents="none" style={[styles.authGlow, styles.authGlowSide]} />
+      <View pointerEvents="none" style={styles.floatingSparkOne} />
+      <View pointerEvents="none" style={styles.floatingSparkTwo} />
+    </>
+  );
+});
+
+const AuthStory = memo(function AuthStory() {
+  return (
+    <Animated.View entering={FadeInDown.duration(500)} style={styles.authStory}>
+      <BrandHeader subtitle="Social, with room for all of you." />
+      <View style={styles.authHeroCopy}>
+        <View style={styles.heroEyebrowRow}><View style={styles.liveDot} /><Text style={styles.heroEyebrow}>A new kind of social</Text></View>
+        <Text style={styles.heroTitle}>Your people.{`\n`}Your <Text style={styles.heroAccent}>kind</Text> of loud.</Text>
+        <Text style={styles.heroDescription}>Share the little things, find your next big thing, and feel a little closer to the people who make you, you.</Text>
+      </View>
+      <View style={styles.creatorFloatCard}>
+        <LinearGradient colors={["rgba(124,58,237,0.2)", "rgba(6,182,212,0.12)"]} style={StyleSheet.absoluteFill} />
+        <View style={styles.floatCardTop}><View style={styles.floatAvatar}><Text style={styles.floatAvatarText}>M</Text></View><View style={{ flex: 1 }}><Text style={styles.floatName}>maya.creates <Text style={{ color: colors.cyan }}>✦</Text></Text><Text style={styles.floatMeta}>making a little magic</Text></View><Ionicons name="sparkles" size={18} color={colors.violetLight} /></View>
+        <View style={styles.floatArtwork}><View style={styles.artShapeOne} /><View style={styles.artShapeTwo} /><Text style={styles.artworkText}>MAKE{`\n`}ROOM{`\n`}FOR JOY</Text></View>
+        <View style={styles.floatCardBottom}><Text style={styles.floatMeta}>♡  2.4k</Text><Text style={styles.floatMeta}>✦  your kind of people</Text></View>
+      </View>
+      <View style={styles.authSocialProof}><View style={styles.proofFaces}><View style={[styles.proofFace, { backgroundColor: "#7C3AED" }]} /><View style={[styles.proofFace, { backgroundColor: "#0891B2" }]} /><View style={[styles.proofFace, { backgroundColor: "#DB2777" }]} /><View style={[styles.proofFace, { backgroundColor: "#059669" }]} /></View><Text style={styles.proofText}>A softer corner of the internet.</Text></View>
+    </Animated.View>
+  );
+});
+
+const AuthFooter = memo(function AuthFooter({ isCompact }: { isCompact: boolean }) {
+  return (
+    <View style={[styles.authFooter, isCompact && styles.authFooterCompact]}>
+      <BrandHeader subtitle=" " />
+      <Text style={styles.footerLegal}>© 2026 Vyzu · Made for the moments that matter</Text>
+    </View>
+  );
+});
+
+/**
+ * The auth shell is intentionally stateless: typing is owned by AuthCardPanel,
+ * so the backdrop, marketing panel, scroll container and footer never re-render
+ * on a keystroke.
+ */
+export function AuthScreen({
+  onPreview,
+  onAuthenticated
+}: {
+  onPreview: () => void;
+  onAuthenticated: (result: Awaited<ReturnType<typeof signIn>>) => void | Promise<void>;
+}) {
+  const { width, height } = useWindowDimensions();
+  const isCompact = width < 470;
+  const isTiny = width < 350;
+  return (
+    <View style={[styles.authRoot, webShellStyle]}>
+      <AuthBackdrop />
+      <KeyboardAvoidingView style={styles.authKeyboard} behavior={Platform.OS === "ios" ? "padding" : undefined}>
+        <ScrollView
+          style={[styles.authScrollView, webVerticalScrollStyle]}
+          contentContainerStyle={[styles.authScroll, isCompact && styles.authScrollCompact, { paddingHorizontal: isTiny ? 12 : isCompact ? 18 : 36, paddingTop: Math.min(isCompact ? 28 : 30, height * 0.05) }]}
+          keyboardShouldPersistTaps="handled"
+          keyboardDismissMode={Platform.OS === "ios" ? "interactive" : "none"}
+          automaticallyAdjustKeyboardInsets={Platform.OS === "ios"}
+        >
+          <View style={[styles.authMain, !isCompact && styles.authMainWide]}>
+            {!isCompact ? <AuthStory /> : null}
+            <AuthCardPanel isCompact={isCompact} isTiny={isTiny} onPreview={onPreview} onAuthenticated={onAuthenticated} />
           </View>
-          <View style={[styles.authFooter, isCompact && styles.authFooterCompact]}><BrandHeader subtitle=" " /><Text style={styles.footerLegal}>© 2026 Vyzu · Made for the moments that matter</Text></View>
+          <AuthFooter isCompact={isCompact} />
         </ScrollView>
       </KeyboardAvoidingView>
     </View>
@@ -535,13 +646,14 @@ const styles = StyleSheet.create({
   splashFooter: { position: "absolute", bottom: 42, flexDirection: "row", alignItems: "center", gap: 8 },
   splashDot: { width: 6, height: 6, borderRadius: 4, backgroundColor: colors.cyan },
   splashFooterText: { color: colors.textQuiet, fontSize: 11 },
-  authRoot: { flex: 1, backgroundColor: colors.background, overflow: "hidden" },
+  authRoot: { flex: 1, minHeight: 0, backgroundColor: colors.background, overflow: "hidden" },
   authGlow: { position: "absolute", borderRadius: 999, opacity: 0.16 },
   authGlowTop: { width: 440, height: 440, backgroundColor: colors.violet, top: -300, left: "24%" },
   authGlowSide: { width: 340, height: 340, backgroundColor: colors.cyan, bottom: -240, right: -180, opacity: 0.1 },
   floatingSparkOne: { position: "absolute", width: 5, height: 5, borderRadius: 3, backgroundColor: colors.cyan, top: "18%", right: "17%", opacity: 0.72 },
   floatingSparkTwo: { position: "absolute", width: 4, height: 4, borderRadius: 2, backgroundColor: colors.violetLight, bottom: "19%", left: "11%", opacity: 0.7 },
-  authKeyboard: { flex: 1 },
+  authKeyboard: { flex: 1, minHeight: 0 },
+  authScrollView: { flex: 1, minHeight: 0 },
   authScroll: { minHeight: "100%", justifyContent: "space-between", alignItems: "center", paddingHorizontal: 36, paddingTop: 30, paddingBottom: 20 },
   authScrollCompact: { paddingHorizontal: 18, paddingTop: 28, paddingBottom: 16 },
   authMain: { width: "100%", maxWidth: 470, flexGrow: 1, justifyContent: "center" },
@@ -602,7 +714,8 @@ const styles = StyleSheet.create({
   otpSentLabel: { color: colors.textQuiet, fontSize: 9, fontWeight: "700", letterSpacing: 0.6, textTransform: "uppercase" },
   otpSentEmail: { color: colors.text, fontSize: 12, fontWeight: "600", marginTop: 2 },
   otpHint: { color: colors.textQuiet, fontSize: 10, lineHeight: 15, paddingHorizontal: 2 },
-  otpNoticeBox: { flexDirection: "row", alignItems: "center", gap: 8, padding: 11, borderRadius: 12, backgroundColor: "rgba(6,182,212,0.08)", borderWidth: 1, borderColor: "rgba(6,182,212,0.2)", marginTop: 12 },
+  messageSlot: { minHeight: 58, justifyContent: "center", paddingTop: 8 },
+  otpNoticeBox: { flexDirection: "row", alignItems: "center", gap: 8, padding: 11, borderRadius: 12, backgroundColor: "rgba(6,182,212,0.08)", borderWidth: 1, borderColor: "rgba(6,182,212,0.2)" },
   otpNoticeText: { color: colors.textMuted, fontSize: 10.5, flex: 1, lineHeight: 15 },
   otpBackButton: { flexDirection: "row", alignItems: "center", justifyContent: "center", gap: 6, marginTop: 13, paddingVertical: 4 },
   otpBackText: { color: colors.textMuted, fontSize: 11, fontWeight: "600" },
@@ -611,7 +724,7 @@ const styles = StyleSheet.create({
   resendRow: { flexDirection: "row", alignItems: "center", justifyContent: "space-between", marginTop: 14, paddingHorizontal: 2 },
   resendText: { color: colors.violetLight, fontSize: 11, fontWeight: "600" },
   resendTextDisabled: { color: colors.textQuiet },
-  errorBox: { flexDirection: "row", alignItems: "center", gap: 8, padding: 11, borderRadius: 12, backgroundColor: "rgba(251,113,133,0.09)", borderWidth: 1, borderColor: "rgba(251,113,133,0.2)", marginVertical: 12 },
+  errorBox: { flexDirection: "row", alignItems: "center", gap: 8, padding: 11, borderRadius: 12, backgroundColor: "rgba(251,113,133,0.09)", borderWidth: 1, borderColor: "rgba(251,113,133,0.2)" },
   errorText: { color: "#FDA4AF", fontSize: 11, flex: 1, lineHeight: 16 },
   verificationActions: { gap: 8 },
   orRow: { flexDirection: "row", alignItems: "center", gap: 10, marginVertical: 19 },

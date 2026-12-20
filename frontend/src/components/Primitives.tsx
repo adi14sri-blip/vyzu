@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { memo, useState } from "react";
 import {
   ActivityIndicator,
   Image,
@@ -89,13 +89,13 @@ export function GlassCard({ children, style }: React.PropsWithChildren<{ style?:
   return <GlassSurface intensity={30} style={StyleSheet.flatten([styles.glassCard, style])}>{children}</GlassSurface>;
 }
 
-export function GlassSurface({
-  children,
-  style,
-  intensity = 24
-}: React.PropsWithChildren<{ style?: StyleProp<ViewStyle>; intensity?: number }>) {
+/**
+ * Decorative glass layers are kept in a memoized child so typing into a form
+ * never recreates the gradient (or a native BlurView) on every keystroke.
+ */
+const GlassLayers = memo(function GlassLayers({ intensity }: { intensity: number }) {
   return (
-    <View style={[styles.glassSurface, style]}>
+    <>
       {/* Backdrop-filter blur is very expensive inside Safari scrolling lists.
           Web keeps the same layered gradient/glass look without live blur. */}
       {Platform.OS === "web" ? null : (
@@ -115,6 +115,18 @@ export function GlassSurface({
         style={StyleSheet.absoluteFill}
       />
       <View pointerEvents="none" style={styles.glassHighlight} />
+    </>
+  );
+});
+
+export function GlassSurface({
+  children,
+  style,
+  intensity = 24
+}: React.PropsWithChildren<{ style?: StyleProp<ViewStyle>; intensity?: number }>) {
+  return (
+    <View style={[styles.glassSurface, style]}>
+      <GlassLayers intensity={intensity} />
       {children}
     </View>
   );
@@ -141,7 +153,11 @@ export function SectionHeading({
   );
 }
 
-export function Field({
+/**
+ * Memoized so a keystroke in one field does not re-render sibling fields.
+ * Keep icons/callbacks stable in callers to get the full benefit.
+ */
+export const Field = memo(function Field({
   label,
   icon,
   secureTextEntry,
@@ -149,13 +165,16 @@ export function Field({
 }: TextInputProps & { label: string; icon: React.ReactNode }) {
   const [focused, setFocused] = useState(false);
   return (
-    <View style={[styles.field, focused && styles.fieldFocused]}>
-      <View style={styles.fieldIcon}>{icon}</View>
+    <View style={[styles.field, focused && styles.fieldFocused, focused && webFieldFocused]}>
+      <View pointerEvents="none" style={styles.fieldIcon}>{icon}</View>
       <View style={styles.fieldBody}>
-        <Text style={[styles.fieldLabel, (focused || Boolean(props.value)) && styles.fieldLabelActive]}>{label}</Text>
+        <Text pointerEvents="none" style={[styles.fieldLabel, (focused || Boolean(props.value)) && styles.fieldLabelActive]}>{label}</Text>
         <TextInput
           placeholderTextColor={colors.textQuiet}
           autoCapitalize="none"
+          autoCorrect={false}
+          spellCheck={false}
+          selectionColor={colors.violetLight}
           onFocus={(event) => {
             setFocused(true);
             props.onFocus?.(event);
@@ -165,13 +184,13 @@ export function Field({
             props.onBlur?.(event);
           }}
           secureTextEntry={secureTextEntry}
-          style={styles.fieldInput}
+          style={[styles.fieldInput, webInputStyle]}
           {...props}
         />
       </View>
     </View>
   );
-}
+});
 
 export function Pill({
   label,
@@ -224,6 +243,24 @@ export function Avatar({
 export function Surface({ children, style }: React.PropsWithChildren<{ style?: ViewStyle }>) {
   return <View style={[styles.surface, style]}>{children}</View>;
 }
+
+const webInputStyle = Platform.OS === "web"
+  ? ({
+      // The container border is the focus ring; suppress Safari's default
+      // outline so focus does not draw a second, jumpy ring around the input.
+      outlineStyle: "none",
+      outlineWidth: 0,
+      caretColor: colors.violetLight
+    } as unknown as ViewStyle)
+  : null;
+
+const webFieldFocused = Platform.OS === "web"
+  ? ({
+      // Outline paints outside the box and never affects layout.
+      outline: "2px solid rgba(167,139,250,0.32)",
+      outlineOffset: "1px"
+    } as unknown as ViewStyle)
+  : null;
 
 const styles = StyleSheet.create({
   brand: { flexDirection: "row", alignItems: "center", gap: 10 },
