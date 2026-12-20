@@ -28,6 +28,10 @@ const envSchema = z.object({
   WEB_ORIGIN: z.string().url().default("http://localhost:8081"),
   // Extra comma-separated origins allowed by CORS (e.g. the Render Static Site).
   ALLOWED_ORIGINS: optionalEnvString,
+  // Curated PeerTube instances (comma-separated HTTPS origins). Safe public defaults apply when unset.
+  PEERTUBE_INSTANCES: optionalEnvString,
+  // Extra comma-separated blocked keywords for PeerTube titles/descriptions/tags (defaults always enforced).
+  PEERTUBE_BLOCKED_KEYWORDS: optionalEnvString,
   // Discord application credentials for the Interactions endpoint and OAuth2.
   DISCORD_APP_ID: optionalEnvString,
   DISCORD_PUBLIC_KEY: optionalEnvString,

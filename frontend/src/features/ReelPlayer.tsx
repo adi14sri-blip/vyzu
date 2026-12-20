@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { ActivityIndicator, StyleSheet, Text, View } from "react-native";
+import { ActivityIndicator, Image, StyleSheet, Text, View } from "react-native";
 import { useEventListener } from "expo";
 import { LinearGradient } from "expo-linear-gradient";
 import { VideoView, useVideoPlayer } from "expo-video";
@@ -45,6 +45,11 @@ export function ReelPlayer({
   useEffect(() => {
     let cancelled = false;
     setFailed(false);
+    if (reel.source === "peertube") {
+      setUri(null);
+      setResolving(false);
+      return () => { cancelled = true; };
+    }
     if (reel.source === "pixelfed" && reel.video.playbackUrl) {
       setUri(absoluteApiUrl(reel.video.playbackUrl));
       return () => { cancelled = true; };
@@ -68,6 +73,23 @@ export function ReelPlayer({
       });
     return () => { cancelled = true; };
   }, [reel.id, reel.source, reel.video.assetId, reel.video.playbackUrl]);
+
+  const thumbnail = reel.thumbnailUrl ?? reel.video.previewUrl ?? null;
+  if (reel.source === "peertube") {
+    return (
+      <View style={StyleSheet.absoluteFill}>
+        {thumbnail ? (
+          <Image source={{ uri: thumbnail }} resizeMode="cover" style={StyleSheet.absoluteFill} />
+        ) : (
+          <LinearGradient colors={[...gradientFor(reel.id)]} start={{ x: 0.1, y: 1 }} end={{ x: 0.9, y: 0 }} style={StyleSheet.absoluteFill} />
+        )}
+        <View style={styles.peerTubePreview} pointerEvents="none">
+          <Text style={styles.peerTubeKicker}>PEERTUBE PREVIEW</Text>
+          <Text numberOfLines={3} style={styles.peerTubeTitle}>{(reel.title ?? reel.caption) || "PeerTube video"}</Text>
+        </View>
+      </View>
+    );
+  }
 
   if (!uri || failed) {
     return (
@@ -161,5 +183,8 @@ const styles = StyleSheet.create({
   fallback: { flex: 1, alignItems: "center", justifyContent: "center", paddingHorizontal: 34 },
   fallbackKicker: { color: "rgba(255,255,255,0.72)", letterSpacing: 2, fontSize: 9, fontWeight: "800", marginBottom: 12 },
   fallbackTitle: { color: "#FFFFFF", textAlign: "center", fontSize: 26, lineHeight: 31, fontWeight: "800", letterSpacing: -1 },
-  fallbackHint: { color: "rgba(255,255,255,0.65)", fontSize: 10, marginTop: 14 }
+  fallbackHint: { color: "rgba(255,255,255,0.65)", fontSize: 10, marginTop: 14 },
+  peerTubePreview: { position: "absolute", top: 0, left: 0, right: 0, bottom: 0, alignItems: "center", justifyContent: "center", paddingHorizontal: 34 },
+  peerTubeKicker: { color: "rgba(255,255,255,0.82)", letterSpacing: 2, fontSize: 9, fontWeight: "800", marginBottom: 10, textShadowColor: "rgba(0,0,0,0.5)", textShadowRadius: 6 },
+  peerTubeTitle: { color: "#FFFFFF", textAlign: "center", fontSize: 24, lineHeight: 29, fontWeight: "800", letterSpacing: -0.8, textShadowColor: "rgba(0,0,0,0.55)", textShadowRadius: 12 }
 });

@@ -1,0 +1,11 @@
+-- CreateEnum
+CREATE TYPE "AgeTier" AS ENUM ('UNVERIFIED', 'UNDER_13', 'TEEN_13_17', 'ADULT_18_PLUS');
+
+-- AlterEnum
+ALTER TYPE "ReportTargetType" ADD VALUE IF NOT EXISTS 'PEERTUBE';
+
+-- AlterTable
+ALTER TABLE "User"
+  ADD COLUMN "birthYear" INTEGER,
+  ADD COLUMN "ageTier" "AgeTier" NOT NULL DEFAULT 'UNVERIFIED',
+  ADD COLUMN "ageVerifiedAt" TIMESTAMPTZ(6);

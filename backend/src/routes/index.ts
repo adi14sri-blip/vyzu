@@ -3,6 +3,7 @@ import { authenticate } from "../auth";
 import { authRouter } from "./auth.routes";
 import { discordAuthRouter } from "./discord-auth.routes";
 import { feedRouter } from "./feed.routes";
+import { profileRouter } from "./profile.routes";
 import { mediaPublicRouter, mediaRouter, mediaStreamRouter } from "./media.routes";
 import { postsRouter } from "./posts.routes";
 import { usersRouter } from "./users.routes";
@@ -18,6 +19,7 @@ apiRouter.get("/health", (_request, response) => response.json({ status: "ok" })
 apiRouter.use("/auth/discord", discordAuthRouter);
 apiRouter.use("/auth", authRouter);
 apiRouter.use("/feed", authenticate, feedRouter);
+apiRouter.use("/profile", authenticate, profileRouter);
 apiRouter.use("/posts", authenticate, postsRouter);
 apiRouter.use("/media", mediaStreamRouter);
 apiRouter.use("/media", mediaPublicRouter);

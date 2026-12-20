@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import {
   ActivityIndicator,
   Image,
+  Linking,
   Platform,
   Pressable,
   Share,
@@ -26,6 +27,7 @@ import Animated, {
 } from "react-native-reanimated";
 import { io, type Socket } from "socket.io-client";
 import { AppButton, Avatar, GlassSurface, Pill } from "../components/Primitives";
+import { AgeVerifierModal } from "./AgeVerifierModal";
 import { LiveRoomsSheet } from "./LiveRoomsSheet";
 import { ReelCommentsSheet, paletteFor } from "./ReelCommentsSheet";
 import { ReelPlayer } from "./ReelPlayer";
@@ -33,14 +35,18 @@ import { MotionSystem } from "../motion/MotionSystem";
 import {
   ApiError,
   createComment,
+  fetchPeerTubeFeed,
   fetchReelComments,
   fetchReels,
   followUser,
   getApiOrigin,
   getGuestReelId,
+  getReportedPeerTubeIds,
   getStoredAccessToken,
   recordReelView,
   removeReaction,
+  rememberReportedPeerTubeId,
+  reportPeerTubeVideo,
   saveReel,
   unfollowUser,
   unsaveReel,
@@ -73,7 +79,8 @@ export function ReelsScreen({
   onSignIn,
   onCreateReel,
   onReelsCountChange,
-  onOpenSettings
+  onOpenSettings,
+  onUserUpdate
 }: {
   onNotice: (message: string) => void;
   authenticated: boolean;
@@ -82,6 +89,7 @@ export function ReelsScreen({
   onCreateReel: () => void;
   onReelsCountChange: (count: number) => void;
   onOpenSettings: () => void;
+  onUserUpdate?: (user: UserProfile) => void;
 }) {
   const { prefs, update, recordReelView: recordLocalReelView } = usePreferences();
   const [reels, setReels] = useState<ReelItem[]>([]);
@@ -115,6 +123,8 @@ export function ReelsScreen({
   const [commentBusy, setCommentBusy] = useState(false);
   const [guestQuota, setGuestQuota] = useState<GuestReelQuota | null>(null);
   const [guestBlocked, setGuestBlocked] = useState(false);
+  const [ageGateVisible, setAgeGateVisible] = useState(false);
+  const [reportingId, setReportingId] = useState<string | null>(null);
 
   const heartScale = useSharedValue(0);
   const socketRef = useRef<Socket | null>(null);
@@ -185,15 +195,30 @@ export function ReelsScreen({
     const load = async () => {
       if (authenticated) {
         setGuestQuota(null);
-        return fetchReels(topic ?? undefined);
+        const canLoadPeerTube = Boolean(user && user.ageTier !== "UNDER_13");
+        const [base, peer, hiddenIds] = await Promise.all([
+          fetchReels(topic ?? undefined),
+          canLoadPeerTube ? fetchPeerTubeFeed().catch(() => null) : Promise.resolve(null),
+          getReportedPeerTubeIds()
+        ]);
+        const hidden = new Set(hiddenIds);
+        const topicNeedle = topic?.toLowerCase().replace(/^#/, "");
+        const peerItems = (peer?.items ?? []).filter((item) => {
+          if (hidden.has(item.id)) return false;
+          if (!topicNeedle) return true;
+          const haystack = `${item.title ?? item.caption} ${item.tags.join(" ")}`.toLowerCase();
+          return item.tags.includes(topicNeedle) || haystack.includes(topicNeedle);
+        });
+        return { base, peerItems };
       }
       const guestId = await getGuestReelId();
-      return fetchReels(topic ?? undefined, guestId);
+      const base = await fetchReels(topic ?? undefined, guestId);
+      return { base, peerItems: [] as ReelItem[] };
     };
     void load()
-      .then(({ items, topics: fetchedTopics, guest }) => {
+      .then(({ base: { items, topics: fetchedTopics, guest }, peerItems }) => {
         if (!active) return;
-        setReels(items);
+        setReels([...items, ...peerItems]);
         setServerTopics(fetchedTopics);
         if (!authenticated) {
           const quota = guest ?? { limit: 20, watched: 0, remaining: 20, requiresSignIn: false };
@@ -212,7 +237,12 @@ export function ReelsScreen({
         }
       });
     return () => { active = false; };
-  }, [authenticated, topic, refreshKey, onReelsCountChange]);
+  }, [authenticated, topic, refreshKey, onReelsCountChange, user?.id, user?.ageTier]);
+
+  useEffect(() => {
+    if (!authenticated || !user) return;
+    if (!user.ageTier || user.ageTier === "UNVERIFIED" || user.ageTier === "UNDER_13") setAgeGateVisible(true);
+  }, [authenticated, user?.id, user?.ageTier]);
 
   useEffect(() => {
     if (reels.length > 0 && index >= reels.length) setIndex(0);
@@ -292,6 +322,7 @@ export function ReelsScreen({
   useEffect(() => {
     if (!reel) return;
     const postId = reel.id;
+    if (reel.source === "peertube") return;
     const timer = setTimeout(() => {
       if (viewedRef.current.has(postId)) return;
       viewedRef.current.add(postId);
@@ -359,6 +390,7 @@ export function ReelsScreen({
       ? { ...item, liked, likes: Math.max(0, item.likes + (liked ? 1 : -1)) }
       : item));
     apply(nextLiked);
+    if (target.source === "peertube") return; // External source: local feedback only.
     if (nextLiked) {
       void updateReaction(target.id, "LIKE").catch((cause: unknown) => {
         apply(target.liked);
@@ -389,6 +421,7 @@ export function ReelsScreen({
       ? { ...item, following, author: { ...item.author, following } }
       : item));
     apply(next);
+    if (target.source === "peertube") return; // External source: local feedback only.
     const request = next ? followUser(target.author.id) : unfollowUser(target.author.id);
     void request.catch((cause: unknown) => {
       apply(target.following);
@@ -404,6 +437,7 @@ export function ReelsScreen({
     const next = !target.saved;
     const apply = (saved: boolean) => setReels((current) => current.map((item) => item.id === target.id ? { ...item, saved } : item));
     apply(next);
+    if (target.source === "peertube") return; // External source: local feedback only.
     const request = next ? saveReel(target.id) : unsaveReel(target.id);
     void request.catch((cause: unknown) => {
       apply(target.saved);
@@ -424,6 +458,10 @@ export function ReelsScreen({
   const openComments = useCallback((target: ReelItem) => {
     if (!authenticated) {
       onSignIn();
+      return;
+    }
+    if (target.source === "peertube") {
+      onNotice(target.watchUrl ? `Comments for this video are on PeerTube · ${target.watchUrl}` : "Comments for this video are on PeerTube.");
       return;
     }
     commentsPostIdRef.current = target.id;
@@ -458,10 +496,44 @@ export function ReelsScreen({
     }
   }, [commentsDraft, commentsPost, onNotice, registerIncomingComment]);
 
+  const handleAgeVerified = useCallback((profile: UserProfile) => {
+    onUserUpdate?.(profile);
+  }, [onUserUpdate]);
+
+  const handlePeerTubeTap = useCallback((target?: ReelItem | null) => {
+    if (!target || target.source !== "peertube") return;
+    if (!authenticated || !user || !user.ageTier || user.ageTier === "UNVERIFIED" || user.ageTier === "UNDER_13") {
+      setAgeGateVisible(true);
+      return;
+    }
+    if (target.watchUrl) void Linking.openURL(target.watchUrl).catch(() => onNotice("Could not open PeerTube."));
+  }, [authenticated, onNotice, user]);
+
+  const reportPeerTubeItem = useCallback(async (target: ReelItem) => {
+    if (target.source !== "peertube" || reportingId) return;
+    const videoId = target.videoId ?? target.externalId ?? "";
+    const instance = target.instance ?? "";
+    setReportingId(target.id);
+    setReels((current) => current.filter((item) => item.id !== target.id));
+    await rememberReportedPeerTubeId(target.id);
+    try {
+      if (videoId && instance) await reportPeerTubeVideo({ videoId, instance, reason: "PEERTUBE_REPORT" });
+      onNotice("Reported. This PeerTube video is hidden from your feed.");
+    } catch (cause) {
+      onNotice(cause instanceof Error ? `Hidden locally. ${cause.message}` : "Hidden locally. Moderation will retry next time.");
+    } finally {
+      setReportingId(null);
+    }
+  }, [onNotice, reportingId]);
+
   const sendLiveChat = useCallback((rawBody?: string) => {
     const target = reel;
     const body = (rawBody ?? chatDraft).trim();
     if (!target || !body) return;
+    if (target.source === "peertube") {
+      onNotice("PeerTube videos don’t have Vyzu live chat.");
+      return;
+    }
     if (!authenticated) {
       onSignIn();
       return;
@@ -492,7 +564,7 @@ export function ReelsScreen({
     setChatDraft(value);
     const socket = socketRef.current;
     const target = reel;
-    if (!target || !socket?.connected) return;
+    if (!target || target.source === "peertube" || !socket?.connected) return;
     if (typingEmitRef.current) clearTimeout(typingEmitRef.current);
     if (value.trim()) {
       if (localTypingReelRef.current !== target.id) {
@@ -515,6 +587,10 @@ export function ReelsScreen({
     if (!target) return;
     if (!authenticated) {
       onSignIn();
+      return;
+    }
+    if (target.source === "peertube") {
+      pushFloating(emoji);
       return;
     }
     const socket = socketRef.current;
@@ -652,7 +728,14 @@ export function ReelsScreen({
         {reel && !clearMode ? (
           <>
             <LinearGradient colors={["rgba(0,0,0,0.52)", "transparent"]} style={styles.topScrim} pointerEvents="none" />
-            <LinearGradient colors={["transparent", "rgba(10,12,20,0.88)"]} locations={[0, 1]} style={styles.bottomScrim} pointerEvents="none" />
+            <LinearGradient
+              colors={reel.source === "peertube"
+                ? ["transparent", "rgba(10,12,20,0.58)", "rgba(4,5,10,0.97)"]
+                : ["transparent", "rgba(10,12,20,0.88)"]}
+              locations={reel.source === "peertube" ? [0, 0.45, 1] : [0, 1]}
+              style={styles.bottomScrim}
+              pointerEvents="none"
+            />
 
             <View style={styles.reelTopBar}>
               <Pressable onPress={() => setShowTuner((value) => !value)} style={styles.tunerButton} accessibilityLabel="Choose reel topics">
@@ -737,9 +820,27 @@ export function ReelsScreen({
                 <Ionicons name={reel.saved ? "bookmark" : "bookmark-outline"} size={27} color={reel.saved ? colors.amber : "#FFFFFF"} />
                 <Text style={styles.railCount}>{reel.saved ? "Saved" : "Save"}</Text>
               </Pressable>
-              <Pressable onPress={() => setChatOpen(true)} style={styles.railAction} accessibilityLabel="Open reel sound info">
+              {reel.source === "peertube" ? (
+                <Pressable
+                  onPress={() => { void reportPeerTubeItem(reel); }}
+                  disabled={reportingId === reel.id}
+                  style={styles.railAction}
+                  accessibilityLabel="Report PeerTube video"
+                >
+                  <Ionicons name="flag-outline" size={24} color={reportingId === reel.id ? colors.textQuiet : "#FFFFFF"} />
+                  <Text style={styles.railCount}>{reportingId === reel.id ? "…" : "Report"}</Text>
+                </Pressable>
+              ) : null}
+              <Pressable
+                onPress={() => {
+                  if (reel.source === "peertube") handlePeerTubeTap(reel);
+                  else setChatOpen(true);
+                }}
+                style={styles.railAction}
+                accessibilityLabel={reel.source === "peertube" ? "Open PeerTube source" : "Open reel sound info"}
+              >
                 <View style={styles.recordOuter}><View style={styles.recordInner}><Ionicons name="musical-note" size={13} color="#FFFFFF" /></View></View>
-                <Text style={styles.railCount}>Sound</Text>
+                <Text style={styles.railCount}>{reel.source === "peertube" ? "Source" : "Sound"}</Text>
               </Pressable>
             </View>
 
@@ -767,11 +868,18 @@ export function ReelsScreen({
                     ))}
                   </View>
                 ) : null}
-                <Pressable onPress={() => setChatOpen(true)} style={styles.chatPill} accessibilityLabel="Open live chat">
-                  <View style={styles.liveDot} />
-                  <Text style={styles.chatPillText}>{viewerCount > 0 ? `${formatCount(viewerCount)} watching · Live chat` : "Live chat"}</Text>
-                  <Ionicons name="chatbubbles-outline" size={14} color="#FFFFFF" />
-                </Pressable>
+                {reel.source === "peertube" ? (
+                  <Pressable onPress={() => handlePeerTubeTap(reel)} style={styles.peerTubePill} accessibilityLabel="Open this video on PeerTube">
+                    <Ionicons name="open-outline" size={13} color="#FFFFFF" />
+                    <Text style={styles.chatPillText}>Watch on PeerTube · {reel.instance ?? "external"}</Text>
+                  </Pressable>
+                ) : (
+                  <Pressable onPress={() => setChatOpen(true)} style={styles.chatPill} accessibilityLabel="Open live chat">
+                    <View style={styles.liveDot} />
+                    <Text style={styles.chatPillText}>{viewerCount > 0 ? `${formatCount(viewerCount)} watching · Live chat` : "Live chat"}</Text>
+                    <Ionicons name="chatbubbles-outline" size={14} color="#FFFFFF" />
+                  </Pressable>
+                )}
               </>
             ) : null}
 
@@ -781,7 +889,13 @@ export function ReelsScreen({
                   <Text style={styles.creatorHandle}>@{reel.author.username}</Text>
                   {reel.author.isVerified ? <Ionicons name="checkmark-circle" size={14} color={colors.cyan} /> : null}
                   {reel.source === "pixelfed" ? <View style={styles.sourceBadge}><Text style={styles.sourceBadgeText}>Pixelfed</Text></View> : null}
-                  {!reel.author.isSelf ? (
+                  {reel.source === "peertube" ? (
+                    <Pressable onPress={() => handlePeerTubeTap(reel)} style={styles.peerTubeBadge} accessibilityLabel="PeerTube video attribution">
+                      <Ionicons name="play-circle-outline" size={11} color="#FDE68A" />
+                      <Text style={styles.peerTubeBadgeText}>{reel.attribution ?? `@${reel.author.displayName} · via PeerTube`}</Text>
+                    </Pressable>
+                  ) : null}
+                  {!reel.author.isSelf && reel.source !== "peertube" ? (
                     <Pressable onPress={() => toggleFollow(reel)} style={[styles.followPill, reel.following && styles.followingPill]}>
                       <Text style={styles.followText}>{reel.following ? "Following" : "Follow"}</Text>
                     </Pressable>
@@ -928,6 +1042,12 @@ export function ReelsScreen({
         onSignIn={onSignIn}
         onNotice={onNotice}
       />
+      <AgeVerifierModal
+        visible={ageGateVisible}
+        currentTier={user?.ageTier}
+        onClose={() => setAgeGateVisible(false)}
+        onVerified={handleAgeVerified}
+      />
     </View>
   );
 }
@@ -981,6 +1101,9 @@ const styles = StyleSheet.create({
   followText: { color: "#FFFFFF", fontSize: 9, fontWeight: "800" },
   sourceBadge: { paddingHorizontal: 6, paddingVertical: 2, borderRadius: 6, backgroundColor: "rgba(6,182,212,0.24)", borderWidth: 1, borderColor: "rgba(6,182,212,0.5)" },
   sourceBadgeText: { color: "#A5F3FC", fontSize: 8, fontWeight: "800" },
+  peerTubeBadge: { flexDirection: "row", alignItems: "center", gap: 4, paddingHorizontal: 7, paddingVertical: 3, borderRadius: 7, backgroundColor: "rgba(9,9,11,0.62)", borderWidth: 1, borderColor: "rgba(253,230,138,0.55)" },
+  peerTubeBadgeText: { color: "#FDE68A", fontSize: 8.5, fontWeight: "800", letterSpacing: 0.1 },
+  peerTubePill: { position: "absolute", left: 14, bottom: 132, zIndex: 8, flexDirection: "row", alignItems: "center", gap: 6, height: 32, paddingHorizontal: 11, borderRadius: 99, backgroundColor: "rgba(9,9,11,0.62)", borderWidth: 1, borderColor: "rgba(253,230,138,0.4)" },
   reelCaption: { color: "#FFFFFF", fontSize: 12, lineHeight: 17, fontWeight: "600", marginBottom: 5, textShadowColor: "rgba(0,0,0,0.5)", textShadowRadius: 8 },
   reelTags: { color: "#A5F3FC", fontSize: 10, fontWeight: "700", marginBottom: 6 },
   soundRow: { flexDirection: "row", alignItems: "center", gap: 5 },

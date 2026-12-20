@@ -1,0 +1,577 @@
+import type { AgeTier } from "@prisma/client";
+import { isIP } from "node:net";
+import { config } from "./config";
+import { asRecord } from "./reels.service";
+import { redis } from "./redis";
+
+/**
+ * Curated, safe public PeerTube defaults (education, tech, open media, art).
+ * Operators can override with PEERTUBE_INSTANCES (comma-separated HTTPS
+ * origins); anything that is not a clean public HTTPS origin is ignored.
+ */
+export const DEFAULT_PEERTUBE_INSTANCES: readonly string[] = [
+  "https://framatube.org",
+  "https://tilvids.com",
+  "https://diode.zone",
+  "https://makertube.net",
+  "https://video.blender.org"
+];
+
+export const PEERTUBE_CACHE_TTL_SECONDS = 600;
+export const PEERTUBE_PAGE_SIZE = 12;
+export const PEERTUBE_MAX_FEED_ITEMS = 36;
+
+/**
+ * Sexual/explicit/adult terms that are always rejected for every age group,
+ * including adults and verified accounts. Matching is whole-word/phrase based
+ * after normalisation so innocent words are not accidentally caught.
+ */
+export const DEFAULT_PEERTUBE_BLOCKED_KEYWORDS: readonly string[] = [
+  "porn", "pornography", "pornographic", "porno", "xxx",
+  "nsfw", "sex", "sexual", "sexually", "sexy", "sexting", "sex toy", "sex toys",
+  "nude", "nudes", "nudity", "naked", "erotic", "erotica", "adult", "adults",
+  "onlyfans", "only fans", "hentai", "ecchi", "fetish", "bdsm", "kinky",
+  "milf", "camgirl", "cam boy", "webcam sex", "escort", "escorts", "prostitute",
+  "prostitution", "brothel", "stripper", "strip club", "striptease", "lap dance",
+  "masturbation", "masturbate", "masturbating", "orgasm", "orgasms",
+  "blowjob", "blow job", "handjob", "hand job", "cumshot", "cum shot",
+  "ejaculation", "ejaculate", "penetration", "dildo", "dildos", "vibrator",
+  "boobs", "tits", "pussy", "dick", "cock", "penis", "vagina", "vulva",
+  "clitoris", "horny", "threesome", "gangbang", "orgy", "rape", "incest",
+  "pedophile", "pedophilia", "child porn", "csam", "loli", "lolicon",
+  "explicit", "explicitness", "x rated", "xxx rated", "18 plus", "r18"
+];
+
+const SAFE_PEERTUBE_CATEGORY_IDS: ReadonlySet<number> = new Set([
+  1, // Music
+  2, // Films
+  3, // Vehicles
+  4, // Art
+  5, // Sports
+  6, // Travels
+  7, // Gaming
+  12, // How To
+  13, // Education
+  15, // Science & Technology
+  16, // Animals
+  17, // Kids
+  18 // Food
+]);
+
+const SAFE_PEERTUBE_CATEGORY_LABELS: ReadonlySet<string> = new Set([
+  "music", "films", "film", "vehicles", "art", "arts", "sports",
+  "travels", "travel", "gaming", "games", "how to", "howto", "education",
+  "educational", "science", "technology", "science technology", "science and technology",
+  "tech", "animals", "kids", "children", "food", "documentary"
+]);
+
+const memoryCache = new Map<string, { expiresAt: number; items: PeerTubeFeedItem[] }>();
+
+function normalizeWords(value: string): string {
+  return value
+    .normalize("NFKC")
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, " ")
+    .trim();
+}
+
+function isPublicHostname(hostname: string): boolean {
+  const host = hostname.toLowerCase().replace(/^\[|\]$/g, "").replace(/\.$/, "");
+  if (!host || host === "localhost" || host.endsWith(".localhost") || host.endsWith(".local") || host.endsWith(".internal")) {
+    return false;
+  }
+  // Curated instances and media/thumbnail hosts must be public domain names (never IP literals).
+  if (isIP(host) !== 0) return false;
+  return host.includes(".");
+}
+
+function safeHttpsUrl(raw: unknown, allowedOrigins?: ReadonlySet<string>): string | null {
+  if (typeof raw !== "string" || !raw.trim()) return null;
+  try {
+    const url = new URL(raw.trim());
+    if (url.protocol !== "https:" || url.username || url.password) return null;
+    if (!isPublicHostname(url.hostname)) return null;
+    if (allowedOrigins && !allowedOrigins.has(url.origin)) return null;
+    return url.toString();
+  } catch {
+    return null;
+  }
+}
+
+/** Parse curated instances; invalid/non-HTTPS/private entries are dropped, falling back to safe defaults. */
+export function parsePeerTubeInstances(raw: string | undefined | null): string[] {
+  const candidates = raw?.trim() ? raw.split(",") : [...DEFAULT_PEERTUBE_INSTANCES];
+  const origins: string[] = [];
+  const seen = new Set<string>();
+  for (const candidate of candidates) {
+    const trimmed = candidate.trim();
+    if (!trimmed) continue;
+    try {
+      const url = new URL(trimmed);
+      if (url.protocol !== "https:" || url.username || url.password) continue;
+      if (url.search || url.hash) continue;
+      if (url.pathname !== "/" && url.pathname !== "") continue;
+      if (!isPublicHostname(url.hostname)) continue;
+      if (seen.has(url.origin)) continue;
+      seen.add(url.origin);
+      origins.push(url.origin);
+    } catch {
+      // Ignore malformed entries.
+    }
+  }
+  if (origins.length === 0) {
+    if (raw?.trim()) return [...DEFAULT_PEERTUBE_INSTANCES];
+    return [];
+  }
+  return origins;
+}
+
+export function getPeerTubeInstances(): string[] {
+  const parsed = parsePeerTubeInstances(config.PEERTUBE_INSTANCES);
+  return parsed.length ? parsed : [...DEFAULT_PEERTUBE_INSTANCES];
+}
+
+export function getPeerTubeBlockedKeywords(): string[] {
+  const extra = (config.PEERTUBE_BLOCKED_KEYWORDS ?? "")
+    .split(",")
+    .map(normalizeWords)
+    .filter(Boolean);
+  const combined = [...DEFAULT_PEERTUBE_BLOCKED_KEYWORDS, ...extra].map(normalizeWords).filter(Boolean);
+  return [...new Set(combined)];
+}
+
+/** Whole-word/phrase blocked-keyword check across title, description, and tags. */
+export function containsBlockedKeyword(text: string, keywords: readonly string[] = getPeerTubeBlockedKeywords()): boolean {
+  const normalized = ` ${normalizeWords(text)} `;
+  if (normalized.trim().length === 0) return false;
+  for (const keyword of keywords) {
+    const token = normalizeWords(keyword);
+    if (token.length >= 2 && normalized.includes(` ${token} `)) return true;
+  }
+  return false;
+}
+
+function categoryParts(category: unknown): { id: number | null; label: string | null } {
+  if (typeof category === "number" && Number.isFinite(category)) return { id: category, label: null };
+  if (typeof category === "string") return { id: null, label: category };
+  const record = asRecord(category);
+  const id = typeof record.id === "number" && Number.isFinite(record.id) ? record.id : null;
+  const label = typeof record.label === "string" && record.label.trim() ? record.label.trim() : null;
+  return { id, label };
+}
+
+export function isSafePeerTubeCategory(category: unknown): boolean {
+  const { id, label } = categoryParts(category);
+  if (id !== null) {
+    if (!SAFE_PEERTUBE_CATEGORY_IDS.has(id)) return false;
+    if (label) return SAFE_PEERTUBE_CATEGORY_LABELS.has(normalizeWords(label));
+    return true;
+  }
+  if (!label) return false;
+  return SAFE_PEERTUBE_CATEGORY_LABELS.has(normalizeWords(label));
+}
+
+function extractTags(value: unknown): string[] {
+  if (!Array.isArray(value)) return [];
+  const tags: string[] = [];
+  for (const item of value) {
+    if (typeof item !== "string") continue;
+    const tag = item.trim().replace(/^#/, "").slice(0, 40);
+    if (tag && !tags.includes(tag)) tags.push(tag);
+    if (tags.length >= 12) break;
+  }
+  return tags;
+}
+
+function hasUnsafeFlags(video: Record<string, unknown>): boolean {
+  if (video.nsfw === true || video.nsfw === 1 || video.nsfw === "true") return true;
+  // Strict: only an explicit zero flag value is safe. Any non-zero flag
+  // (1 = violent, 2 = explicit sex, or a combination) or missing value is rejected.
+  const flags = video.nsfwFlags;
+  return !(flags === 0 || flags === "0");
+}
+
+function stripDescription(value: unknown): string {
+  if (typeof value !== "string") return "";
+  return value.replace(/<[^>]*>/g, " ").replace(/\s+/g, " ").trim();
+}
+
+function snippet(value: string, maxLength = 220): string {
+  if (value.length <= maxLength) return value;
+  return `${value.slice(0, maxLength - 1).trimEnd()}…`;
+}
+
+function resolveAssetUrl(
+  raw: unknown,
+  instanceOrigin: string,
+  allowedOrigins: ReadonlySet<string>
+): string | null {
+  if (typeof raw !== "string" || !raw.trim()) return null;
+  const value = raw.trim();
+  if (/^https?:\/\//i.test(value)) return safeHttpsUrl(value, allowedOrigins);
+  try {
+    return safeHttpsUrl(new URL(value.startsWith("/") ? value : `/${value}`, instanceOrigin).toString(), allowedOrigins);
+  } catch {
+    return null;
+  }
+}
+
+function firstAvatar(record: Record<string, unknown>): string | null {
+  const avatars = Array.isArray(record.avatars) ? record.avatars : [];
+  for (const avatar of avatars) {
+    const fileUrl = asRecord(avatar).fileUrl;
+    if (typeof fileUrl === "string") return fileUrl;
+  }
+  return null;
+}
+
+export interface PeerTubeFeedItem {
+  id: string;
+  source: "peertube";
+  title: string;
+  caption: string;
+  description: string;
+  descriptionSnippet: string;
+  tags: string[];
+  sound: string;
+  createdAt: string;
+  shareUrl: string;
+  watchUrl: string;
+  embedUrl: string;
+  thumbnailUrl: string | null;
+  duration: number;
+  license: string;
+  licenseLabel: string;
+  instance: string;
+  channel: { name: string; displayName: string; url: string | null };
+  attribution: string;
+  videoId: string;
+  externalId: string;
+  author: {
+    id: string;
+    username: string;
+    displayName: string;
+    avatarUrl: string | null;
+    isVerified: boolean;
+    following: boolean;
+    isSelf: boolean;
+  };
+  video: {
+    assetId: string;
+    playbackUrl: string | null;
+    previewUrl: string | null;
+    width: number | null;
+    height: number | null;
+  };
+  likes: number;
+  comments: number;
+  views: number;
+  liked: boolean;
+  saved: boolean;
+  following: boolean;
+}
+
+export interface PeerTubeFilterOptions {
+  keywords?: readonly string[];
+  allowedOrigins?: ReadonlySet<string>;
+}
+
+function passesGlobalFilters(video: unknown, keywords: readonly string[]): Record<string, unknown> | null {
+  const record = asRecord(video);
+  if (Object.keys(record).length === 0) return null;
+  if (hasUnsafeFlags(record)) return null;
+  const title = typeof record.name === "string" ? record.name.trim() : "";
+  if (!title) return null;
+  const tags = extractTags(record.tags);
+  const description = stripDescription(record.description ?? record.truncatedDescription);
+  if (containsBlockedKeyword(`${title} ${description} ${tags.join(" ")}`, keywords)) return null;
+  return { ...record, __title: title, __description: description, __tags: tags };
+}
+
+/**
+ * Server-side safety gate applied to every PeerTube video for ALL users:
+ * explicit nsfw, any non-zero nsfwFlags (violent, explicit sex, or combined),
+ * and blocked sexual/adult keywords are always rejected. UNDER_13 is fully
+ * blocked. UNVERIFIED (strict default) and TEEN_13_17 additionally require a
+ * safe category; ADULT_18_PLUS skips only the category restriction.
+ */
+export function isPeerTubeVideoAllowed(
+  video: unknown,
+  ageTier: AgeTier,
+  options: PeerTubeFilterOptions = {}
+): boolean {
+  if (ageTier === "UNDER_13") return false;
+  const keywords = options.keywords ?? getPeerTubeBlockedKeywords();
+  const filtered = passesGlobalFilters(video, keywords);
+  if (!filtered) return false;
+  if (ageTier === "ADULT_18_PLUS") return true;
+  return isSafePeerTubeCategory(filtered.category);
+}
+
+export function normalizePeerTubeVideo(
+  video: unknown,
+  instanceOrigin: string,
+  ageTier: AgeTier,
+  options: PeerTubeFilterOptions = {}
+): PeerTubeFeedItem | null {
+  if (ageTier === "UNDER_13") return null;
+  let originUrl: URL;
+  try {
+    originUrl = new URL(instanceOrigin);
+  } catch {
+    return null;
+  }
+  if (!safeHttpsUrl(originUrl.origin)) return null;
+  const instanceOriginNormalized = originUrl.origin;
+  const allowedOrigins = options.allowedOrigins ?? new Set([instanceOriginNormalized]);
+  if (!allowedOrigins.has(instanceOriginNormalized)) return null;
+
+  const keywords = options.keywords ?? getPeerTubeBlockedKeywords();
+  const filtered = passesGlobalFilters(video, keywords);
+  if (!filtered) return null;
+  if (ageTier !== "ADULT_18_PLUS" && !isSafePeerTubeCategory(filtered.category)) return null;
+
+  const rawUuid = typeof filtered.uuid === "string" && filtered.uuid.trim()
+    ? filtered.uuid.trim()
+    : typeof filtered.shortUUID === "string" && filtered.shortUUID.trim()
+      ? filtered.shortUUID.trim()
+      : typeof filtered.id === "number" ? String(filtered.id) : null;
+  if (!rawUuid || !/^[A-Za-z0-9_-]{1,64}$/.test(rawUuid)) return null;
+
+  const title = filtered.__title as string;
+  const description = filtered.__description as string;
+  const tags = filtered.__tags as string[];
+  const hostname = originUrl.hostname.toLowerCase();
+  const watchUrl = `${instanceOriginNormalized}/w/${encodeURIComponent(rawUuid)}`;
+  const embedUrl = `${instanceOriginNormalized}/videos/embed/${encodeURIComponent(rawUuid)}`;
+
+  const channelRecord = asRecord(filtered.channel);
+  const accountRecord = asRecord(filtered.account);
+  const rawChannelName = typeof channelRecord.name === "string" && channelRecord.name.trim()
+    ? channelRecord.name.trim()
+    : typeof accountRecord.name === "string" && accountRecord.name.trim()
+      ? accountRecord.name.trim()
+      : "peertube";
+  const rawDisplayName = typeof channelRecord.displayName === "string" && channelRecord.displayName.trim()
+    ? channelRecord.displayName.trim()
+    : typeof accountRecord.displayName === "string" && accountRecord.displayName.trim()
+      ? accountRecord.displayName.trim()
+      : rawChannelName;
+  const channelName = rawChannelName.replace(/^@/, "").slice(0, 80);
+  const channelDisplayName = rawDisplayName.replace(/^@/, "").slice(0, 80);
+
+  const thumbnails = Array.isArray(filtered.thumbnails) ? filtered.thumbnails : [];
+  const thumbnailCandidates: unknown[] = [
+    filtered.thumbnailUrl,
+    filtered.thumbnailPath,
+    filtered.previewUrl,
+    filtered.previewPath,
+    asRecord(thumbnails[0]).fileUrl,
+    asRecord(thumbnails[0]).url
+  ];
+  let thumbnailUrl: string | null = null;
+  for (const candidate of thumbnailCandidates) {
+    const resolved = resolveAssetUrl(candidate, instanceOriginNormalized, allowedOrigins);
+    if (resolved) {
+      thumbnailUrl = resolved;
+      break;
+    }
+  }
+  const avatarUrl = resolveAssetUrl(firstAvatar(channelRecord) ?? firstAvatar(accountRecord), instanceOriginNormalized, allowedOrigins);
+
+  const licenceRecord = asRecord(filtered.licence ?? filtered.license);
+  const licenseLabel = typeof licenceRecord.label === "string" && licenceRecord.label.trim()
+    ? licenceRecord.label.trim().slice(0, 80)
+    : "Unknown license";
+  const licenseId = licenceRecord.id;
+  const license = typeof licenseId === "number" || typeof licenseId === "string" ? String(licenseId) : licenseLabel;
+
+  const published = typeof filtered.publishedAt === "string" ? Date.parse(filtered.publishedAt) : NaN;
+  const created = typeof filtered.createdAt === "string" ? Date.parse(filtered.createdAt) : NaN;
+  const timestamp = Number.isFinite(published) ? published : Number.isFinite(created) ? created : Date.now();
+  const createdAt = new Date(timestamp).toISOString();
+
+  const rawDuration = typeof filtered.duration === "number" && Number.isFinite(filtered.duration) ? filtered.duration : 0;
+  const duration = Math.max(0, Math.round(rawDuration));
+  const rawViews = typeof filtered.views === "number" && Number.isFinite(filtered.views) ? filtered.views : 0;
+  const views = Math.max(0, Math.round(rawViews));
+  const descriptionText = snippet(description);
+  const attribution = `@${channelDisplayName} · via PeerTube`;
+  const caption = descriptionText ? `${title} — ${descriptionText}` : title;
+
+  return {
+    id: `peertube:${hostname}:${rawUuid}`,
+    source: "peertube",
+    title,
+    caption,
+    description: descriptionText,
+    descriptionSnippet: descriptionText,
+    tags,
+    sound: attribution,
+    createdAt,
+    shareUrl: watchUrl,
+    watchUrl,
+    embedUrl,
+    thumbnailUrl,
+    duration,
+    license,
+    licenseLabel,
+    instance: hostname,
+    channel: { name: channelName, displayName: channelDisplayName, url: null },
+    attribution,
+    videoId: rawUuid,
+    externalId: rawUuid,
+    author: {
+      id: `peertube:${hostname}:${channelName.toLowerCase()}`,
+      username: channelName,
+      displayName: channelDisplayName,
+      avatarUrl,
+      isVerified: false,
+      following: false,
+      isSelf: false
+    },
+    video: {
+      assetId: "",
+      playbackUrl: null,
+      previewUrl: thumbnailUrl,
+      width: null,
+      height: null
+    },
+    likes: 0,
+    comments: 0,
+    views,
+    liked: false,
+    saved: false,
+    following: false
+  };
+}
+
+export interface PeerTubeFeedResult {
+  items: PeerTubeFeedItem[];
+  total: number;
+  source: "peertube";
+  ageTier: AgeTier;
+  reason?: "UNDER_13_RESTRICTED";
+  cached?: boolean;
+}
+
+export interface GetPeerTubeFeedOptions {
+  ageTier: AgeTier;
+  fetchImpl?: typeof fetch;
+  instances?: readonly string[];
+  keywords?: readonly string[];
+  cache?: boolean;
+}
+
+function cacheKey(ageTier: AgeTier): string {
+  return `vyzu:peertube:feed:v1:${ageTier}`;
+}
+
+async function readCache(ageTier: AgeTier): Promise<PeerTubeFeedItem[] | null> {
+  const key = cacheKey(ageTier);
+  try {
+    const raw = await redis.get(key);
+    if (raw) {
+      const parsed = JSON.parse(raw) as unknown;
+      if (Array.isArray(parsed)) return parsed as PeerTubeFeedItem[];
+    }
+  } catch {
+    // Fall through to in-memory cache.
+  }
+  const memory = memoryCache.get(key);
+  if (memory && memory.expiresAt > Date.now()) return memory.items;
+  if (memory) memoryCache.delete(key);
+  return null;
+}
+
+async function writeCache(ageTier: AgeTier, items: PeerTubeFeedItem[]): Promise<void> {
+  const key = cacheKey(ageTier);
+  memoryCache.set(key, { expiresAt: Date.now() + PEERTUBE_CACHE_TTL_SECONDS * 1000, items });
+  try {
+    await redis.set(key, JSON.stringify(items), "EX", PEERTUBE_CACHE_TTL_SECONDS);
+  } catch {
+    // In-memory cache remains available.
+  }
+}
+
+async function fetchInstanceVideos(
+  origin: string,
+  ageTier: AgeTier,
+  keywords: readonly string[],
+  allowedOrigins: ReadonlySet<string>,
+  fetchImpl: typeof fetch
+): Promise<PeerTubeFeedItem[]> {
+  const url = new URL("/api/v1/videos", origin);
+  url.searchParams.set("nsfw", "false");
+  url.searchParams.set("sort", "-publishedAt");
+  url.searchParams.set("count", String(PEERTUBE_PAGE_SIZE));
+
+  const response = await fetchImpl(url.toString(), {
+    headers: {
+      accept: "application/json",
+      "user-agent": "VyzuPeerTubeProxy/1.0"
+    },
+    redirect: "error",
+    signal: AbortSignal.timeout(8_000)
+  });
+  if (response.ok === false) return [];
+  const payload = await response.json() as unknown;
+  const list = Array.isArray(payload) ? payload : asRecord(payload).data;
+  if (!Array.isArray(list)) return [];
+  const items: PeerTubeFeedItem[] = [];
+  for (const video of list) {
+    const normalized = normalizePeerTubeVideo(video, origin, ageTier, { keywords, allowedOrigins });
+    if (normalized) items.push(normalized);
+  }
+  return items;
+}
+
+/**
+ * Fetch, filter, normalize, and cache PeerTube videos per age tier.
+ * Every network request goes only to the parsed allowlisted HTTPS origins;
+ * redirects are refused. Failures on one instance never break the feed.
+ */
+export async function getPeerTubeFeed(options: GetPeerTubeFeedOptions): Promise<PeerTubeFeedResult> {
+  const { ageTier } = options;
+  if (ageTier === "UNDER_13") {
+    return { items: [], total: 0, source: "peertube", ageTier, reason: "UNDER_13_RESTRICTED" };
+  }
+
+  const useCache = options.cache !== false;
+  if (useCache) {
+    const cached = await readCache(ageTier);
+    if (cached) {
+      return { items: cached, total: cached.length, source: "peertube", ageTier, cached: true };
+    }
+  }
+
+  const instances = (options.instances ?? getPeerTubeInstances())
+    .map((value) => parsePeerTubeInstances(value))
+    .flat()
+    .filter((origin, index, all) => all.indexOf(origin) === index);
+  const allowedOrigins = new Set(instances);
+  const keywords = options.keywords ?? getPeerTubeBlockedKeywords();
+  const fetchImpl = options.fetchImpl ?? fetch;
+
+  let anySuccess = false;
+  const settled = await Promise.allSettled(instances.map(async (origin) => {
+    const items = await fetchInstanceVideos(origin, ageTier, keywords, allowedOrigins, fetchImpl);
+    anySuccess = true;
+    return items;
+  }));
+
+  const deduped = new Map<string, PeerTubeFeedItem>();
+  for (const result of settled) {
+    if (result.status !== "fulfilled") continue;
+    for (const item of result.value) {
+      if (!deduped.has(item.id)) deduped.set(item.id, item);
+    }
+  }
+  const items = [...deduped.values()]
+    .sort((left, right) => Date.parse(right.createdAt) - Date.parse(left.createdAt))
+    .slice(0, PEERTUBE_MAX_FEED_ITEMS);
+
+  if (useCache && anySuccess) await writeCache(ageTier, items);
+
+  return { items, total: items.length, source: "peertube", ageTier };
+}

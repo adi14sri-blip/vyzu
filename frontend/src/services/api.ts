@@ -56,12 +56,17 @@ export interface E2eePublicKeyJwk {
   y: string;
 }
 
+export type AgeTier = "UNVERIFIED" | "UNDER_13" | "TEEN_13_17" | "ADULT_18_PLUS";
+
 export interface UserProfile {
   id: string;
   username: string;
   displayName: string;
   bio?: string | null;
   e2eePublicKey?: E2eePublicKeyJwk | null;
+  /** Server-computed age group; never supplied by the client. */
+  ageTier?: AgeTier;
+  ageVerifiedAt?: string | null;
 }
 
 export interface AuthResult {
@@ -301,7 +306,7 @@ export function absoluteApiUrl(path: string) {
 
 export interface ReelItem {
   id: string;
-  source: "vyzu" | "pixelfed";
+  source: "vyzu" | "pixelfed" | "peertube";
   caption: string;
   tags: string[];
   sound: string;
@@ -329,6 +334,30 @@ export interface ReelItem {
   liked: boolean;
   saved: boolean;
   following: boolean;
+  /** PeerTube attribution fields (present when source === "peertube"). */
+  title?: string;
+  description?: string;
+  descriptionSnippet?: string;
+  thumbnailUrl?: string | null;
+  watchUrl?: string;
+  embedUrl?: string;
+  duration?: number;
+  license?: string;
+  licenseLabel?: string;
+  instance?: string;
+  attribution?: string;
+  videoId?: string;
+  externalId?: string;
+  channel?: { name: string; displayName: string; url: string | null };
+}
+
+export interface PeerTubeFeedResult {
+  items: ReelItem[];
+  total: number;
+  source: "peertube";
+  ageTier: AgeTier;
+  reason?: "UNDER_13_RESTRICTED";
+  cached?: boolean;
 }
 
 export interface ReelComment {
@@ -380,6 +409,51 @@ export async function fetchReels(topic?: string, guestId?: string) {
   const query = topic ? `?topic=${encodeURIComponent(topic)}` : "";
   const headers: Record<string, string> = guestId ? { "x-guest-id": guestId } : {};
   return request<ReelsFeedResult>(`/reels${query}`, { headers });
+}
+
+/** Server-filtered PeerTube source for Reels/Home (authenticated; per-age-tier safe cache). */
+export async function fetchPeerTubeFeed() {
+  return request<PeerTubeFeedResult>("/feed/peertube");
+}
+
+export async function reportPeerTubeVideo(input: { videoId: string; instance: string; reason?: string }) {
+  return request<{ reported: boolean }>("/feed/peertube/report", {
+    method: "POST",
+    body: JSON.stringify(input)
+  });
+}
+
+/** Server-computed age tier; extra fields are never sent, only birthYear. */
+export async function verifyAge(birthYear: number) {
+  const result = await request<{ ageTier: AgeTier; ageVerifiedAt: string; profile: UserProfile }>("/profile/verify-age", {
+    method: "POST",
+    body: JSON.stringify({ birthYear })
+  });
+  await safelyMirror(() => mirrorProfile(result.profile));
+  return result;
+}
+
+const REPORTED_PEERTUBE_KEY = "vyzu.peertube.reported.v1";
+
+/** Locally hidden PeerTube video ids (device-only, never sent as a block list). */
+export async function getReportedPeerTubeIds(): Promise<string[]> {
+  try {
+    const raw = await AsyncStorage.getItem(REPORTED_PEERTUBE_KEY);
+    const parsed = raw ? JSON.parse(raw) as unknown : [];
+    return Array.isArray(parsed) ? parsed.filter((id): id is string => typeof id === "string").slice(-200) : [];
+  } catch {
+    return [];
+  }
+}
+
+export async function rememberReportedPeerTubeId(id: string): Promise<void> {
+  try {
+    const current = await getReportedPeerTubeIds();
+    if (current.includes(id)) return;
+    await AsyncStorage.setItem(REPORTED_PEERTUBE_KEY, JSON.stringify([...current.slice(-199), id]));
+  } catch {
+    // Local hiding still applies in memory for this session.
+  }
 }
 
 export async function fetchReelComments(postId: string) {

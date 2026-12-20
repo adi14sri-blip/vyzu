@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useState } from "react";
 import {
   Image,
+  Linking,
   Pressable,
   ScrollView,
   StyleSheet,
@@ -15,8 +16,18 @@ import { LinearGradient } from "expo-linear-gradient";
 import Animated, { FadeInDown } from "react-native-reanimated";
 import { AppButton, Avatar, BrandHeader, GlassCard, GlassSurface, SectionHeading, Surface } from "../components/Primitives";
 import { demoPeople, demoPosts } from "./demo-data";
-import type { FeedPost, UserProfile } from "../services/api";
-import { fetchMediaPlayback, getApiUrl, removeReaction, updateReaction } from "../services/api";
+import { AgeVerifierModal } from "./AgeVerifierModal";
+import type { FeedPost, ReelItem, UserProfile } from "../services/api";
+import {
+  fetchMediaPlayback,
+  fetchPeerTubeFeed,
+  getApiUrl,
+  getReportedPeerTubeIds,
+  rememberReportedPeerTubeId,
+  removeReaction,
+  reportPeerTubeVideo,
+  updateReaction
+} from "../services/api";
 import { usePreferences } from "../services/preferences";
 import { colors, radius, spacing } from "../theme/tokens";
 
@@ -177,7 +188,8 @@ export function HomeScreen({
   onNotice,
   onCreate,
   onInbox,
-  onOpenSettings
+  onOpenSettings,
+  onUserUpdate
 }: {
   user: UserProfile | null;
   authenticated: boolean;
@@ -189,13 +201,56 @@ export function HomeScreen({
   onCreate: () => void;
   onInbox: () => void;
   onOpenSettings: () => void;
+  onUserUpdate?: (user: UserProfile) => void;
 }) {
   const [searchOpen, setSearchOpen] = useState(false);
   const [searchQuery, setSearchQuery] = useState("");
   const [feedFilter, setFeedFilter] = useState<"following" | "close" | "topics">("following");
+  const [peerTubeItems, setPeerTubeItems] = useState<ReelItem[]>([]);
+  const [ageGateVisible, setAgeGateVisible] = useState(false);
+  const [reportingPeerId, setReportingPeerId] = useState<string | null>(null);
   const { prefs } = usePreferences();
   const { width } = useWindowDimensions();
   const maxWidth = width > 800 ? 680 : 620;
+
+  useEffect(() => {
+    if (!authenticated || !user || user.ageTier === "UNDER_13") {
+      setPeerTubeItems([]);
+      return;
+    }
+    let active = true;
+    void Promise.all([fetchPeerTubeFeed().catch(() => null), getReportedPeerTubeIds()]).then(([feed, hiddenIds]) => {
+      if (!active) return;
+      const hidden = new Set(hiddenIds);
+      setPeerTubeItems((feed?.items ?? []).filter((item) => !hidden.has(item.id)));
+    });
+    return () => { active = false; };
+  }, [authenticated, user?.id, user?.ageTier]);
+
+  const handlePeerTubeTap = (item: ReelItem) => {
+    if (!authenticated || !user || !user.ageTier || user.ageTier === "UNVERIFIED" || user.ageTier === "UNDER_13") {
+      setAgeGateVisible(true);
+      return;
+    }
+    if (item.watchUrl) void Linking.openURL(item.watchUrl).catch(() => onNotice("Could not open PeerTube."));
+  };
+
+  const reportPeerTubeItem = async (item: ReelItem) => {
+    if (reportingPeerId) return;
+    const videoId = item.videoId ?? item.externalId ?? "";
+    const instance = item.instance ?? "";
+    setReportingPeerId(item.id);
+    setPeerTubeItems((current) => current.filter((entry) => entry.id !== item.id));
+    await rememberReportedPeerTubeId(item.id);
+    try {
+      if (videoId && instance) await reportPeerTubeVideo({ videoId, instance, reason: "PEERTUBE_REPORT" });
+      onNotice("Reported. This PeerTube video is hidden from your feed.");
+    } catch (cause) {
+      onNotice(cause instanceof Error ? `Hidden locally. ${cause.message}` : "Hidden locally. Moderation will retry next time.");
+    } finally {
+      setReportingPeerId(null);
+    }
+  };
   const basePosts = posts.length ? posts : authenticated ? [] : demoPosts;
   const displayPosts = feedFilter === "topics"
     ? basePosts.filter((post) => /#\w+/.test(post.caption ?? ""))
@@ -208,6 +263,7 @@ export function HomeScreen({
       )
     : displayPosts;
   return (
+    <>
     <ScrollView style={styles.page} contentContainerStyle={[styles.pageContent, { maxWidth, gap: prefs.density === "compact" ? 11 : prefs.density === "airy" ? 20 : 15, paddingHorizontal: Math.max(10, Math.min(spacing.md, width * 0.05)) }]} showsVerticalScrollIndicator={false}>
       <View style={styles.topBar}>
         <BrandHeader subtitle={authenticated ? `Good to see you, ${user?.displayName.split(" ")[0] ?? "friend"}` : "A little more you, every day"} />
@@ -284,6 +340,65 @@ export function HomeScreen({
         })}
         <Pressable onPress={onRefresh} style={styles.refreshButton} accessibilityLabel="Refresh feed"><Ionicons name="refresh-outline" size={16} color={refreshing ? colors.violetLight : colors.textQuiet} /></Pressable>
       </View>
+      {authenticated && peerTubeItems.length > 0 ? (
+        <View style={styles.peerTubeSection}>
+          <View style={styles.peerTubeHeading}>
+            <View style={styles.peerTubeHeadingIcon}><Ionicons name="play-circle-outline" size={16} color={colors.amber} /></View>
+            <View style={{ flex: 1 }}>
+              <Text style={styles.peerTubeHeadingTitle}>From PeerTube</Text>
+              <Text style={styles.peerTubeHeadingCopy}>Free &amp; open videos · safely filtered for your age group</Text>
+            </View>
+            <Text style={styles.peerTubeCount}>{peerTubeItems.length}</Text>
+          </View>
+          <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={styles.peerTubeRail}>
+            {peerTubeItems.map((item) => (
+              <View key={item.id} style={styles.peerTubeCard}>
+                <Pressable
+                  onPress={() => handlePeerTubeTap(item)}
+                  style={styles.peerTubeMedia}
+                  accessibilityLabel={`Open ${item.title ?? "PeerTube video"} on PeerTube`}
+                >
+                  {item.thumbnailUrl ? (
+                    <Image source={{ uri: item.thumbnailUrl }} resizeMode="cover" style={StyleSheet.absoluteFill} />
+                  ) : (
+                    <LinearGradient colors={["#312E81", "#0E7490"]} style={StyleSheet.absoluteFill} />
+                  )}
+                  <LinearGradient
+                    colors={["transparent", "rgba(4,5,10,0.55)", "rgba(4,5,10,0.96)"]}
+                    locations={[0, 0.5, 1]}
+                    style={StyleSheet.absoluteFill}
+                    pointerEvents="none"
+                  />
+                  <View style={styles.peerTubeBadge}>
+                    <Ionicons name="play-circle-outline" size={11} color="#FDE68A" />
+                    <Text style={styles.peerTubeBadgeText}>{item.attribution ?? `@${item.author.displayName} · via PeerTube`}</Text>
+                  </View>
+                  <View style={styles.peerTubeMediaFooter} pointerEvents="none">
+                    <Text numberOfLines={2} style={styles.peerTubeCardTitle}>{item.title ?? item.caption}</Text>
+                    <Text numberOfLines={1} style={styles.peerTubeCardMeta}>
+                      {item.instance}{item.licenseLabel ? ` · ${item.licenseLabel}` : ""}
+                    </Text>
+                  </View>
+                </Pressable>
+                <View style={styles.peerTubeCardActions}>
+                  <Text numberOfLines={2} style={styles.peerTubeSnippet}>
+                    {item.descriptionSnippet ?? item.description ?? "Open on PeerTube to watch."}
+                  </Text>
+                  <Pressable
+                    onPress={() => { void reportPeerTubeItem(item); }}
+                    disabled={reportingPeerId === item.id}
+                    style={styles.peerTubeReport}
+                    accessibilityLabel="Report PeerTube video"
+                  >
+                    <Ionicons name="flag-outline" size={12} color={colors.textMuted} />
+                    <Text style={styles.peerTubeReportText}>{reportingPeerId === item.id ? "Reporting…" : "Report"}</Text>
+                  </Pressable>
+                </View>
+              </View>
+            ))}
+          </ScrollView>
+        </View>
+      ) : null}
       {filteredPosts.map((post, index) => <PostCard key={post.id} post={post} index={index} authenticated={authenticated} onComment={onComment} onNotice={onNotice} />)}
       {normalizedQuery && !filteredPosts.length ? (
         <View style={styles.emptyFeed}><Ionicons name="search-outline" size={25} color={colors.violetLight} /><Text style={styles.emptyFeedTitle}>No matches yet</Text><Text style={styles.emptyFeedCopy}>Try another post caption or creator name.</Text></View>
@@ -302,6 +417,13 @@ export function HomeScreen({
       </GlassCard>
       <View style={{ height: 24 }} />
     </ScrollView>
+    <AgeVerifierModal
+      visible={ageGateVisible}
+      currentTier={user?.ageTier}
+      onClose={() => setAgeGateVisible(false)}
+      onVerified={(profile) => onUserUpdate?.(profile)}
+    />
+    </>
   );
 }
 
@@ -374,5 +496,23 @@ const styles = StyleSheet.create({
   emptyFeedTitle: { color: colors.text, fontSize: 13, fontWeight: "700", marginTop: 5 },
   emptyFeedCopy: { color: colors.textMuted, fontSize: 10, textAlign: "center" },
   emptyFeedAction: { flexDirection: "row", alignItems: "center", gap: 6, marginTop: 5 },
-  emptyFeedActionText: { color: colors.violetLight, fontSize: 10, fontWeight: "700" }
+  emptyFeedActionText: { color: colors.violetLight, fontSize: 10, fontWeight: "700" },
+  peerTubeSection: { gap: 9 },
+  peerTubeHeading: { flexDirection: "row", alignItems: "center", gap: 9, paddingHorizontal: 2 },
+  peerTubeHeadingIcon: { width: 32, height: 32, borderRadius: 11, alignItems: "center", justifyContent: "center", backgroundColor: "rgba(253,230,138,0.12)", borderWidth: 1, borderColor: "rgba(253,230,138,0.24)" },
+  peerTubeHeadingTitle: { color: colors.text, fontSize: 12, fontWeight: "800", letterSpacing: -0.1 },
+  peerTubeHeadingCopy: { color: colors.textQuiet, fontSize: 9, marginTop: 2 },
+  peerTubeCount: { color: "#FDE68A", fontSize: 10, fontWeight: "800", paddingHorizontal: 8, paddingVertical: 4, borderRadius: 99, backgroundColor: "rgba(253,230,138,0.12)" },
+  peerTubeRail: { gap: 11, paddingRight: 6, paddingBottom: 2 },
+  peerTubeCard: { width: 238, borderRadius: radius.lg, overflow: "hidden", backgroundColor: colors.surface, borderWidth: 1, borderColor: colors.border },
+  peerTubeMedia: { height: 156, padding: 11, justifyContent: "space-between", overflow: "hidden", backgroundColor: "#120B20" },
+  peerTubeBadge: { alignSelf: "flex-start", flexDirection: "row", alignItems: "center", gap: 4, paddingHorizontal: 7, paddingVertical: 3, borderRadius: 7, backgroundColor: "rgba(9,9,11,0.62)", borderWidth: 1, borderColor: "rgba(253,230,138,0.48)" },
+  peerTubeBadgeText: { color: "#FDE68A", fontSize: 8.5, fontWeight: "800" },
+  peerTubeMediaFooter: { gap: 3 },
+  peerTubeCardTitle: { color: "#FFFFFF", fontSize: 13, lineHeight: 17, fontWeight: "800", textShadowColor: "rgba(0,0,0,0.55)", textShadowRadius: 8 },
+  peerTubeCardMeta: { color: "rgba(255,255,255,0.7)", fontSize: 8.5, fontWeight: "600" },
+  peerTubeCardActions: { padding: 10, gap: 7 },
+  peerTubeSnippet: { color: colors.textMuted, fontSize: 9.5, lineHeight: 14 },
+  peerTubeReport: { flexDirection: "row", alignItems: "center", alignSelf: "flex-start", gap: 4, paddingVertical: 3, paddingHorizontal: 6, borderRadius: 8, backgroundColor: "rgba(255,255,255,0.04)" },
+  peerTubeReportText: { color: colors.textMuted, fontSize: 9, fontWeight: "700" }
 });

@@ -3,9 +3,51 @@ import { Router } from "express";
 import { z } from "zod";
 import { getAuthenticatedUser } from "../auth";
 import { prisma } from "../db";
+import { HttpError } from "../errors";
 import { rankFeed } from "../feed.service";
+import { getPeerTubeFeed } from "../peertube.service";
+import { redisRateLimit } from "../rate-limit";
 
 export const feedRouter = Router();
+
+const peerTubeFeedLimiter = redisRateLimit({ windowMs: 60_000, limit: 60, namespace: "peertube-feed" });
+const peerTubeReportLimiter = redisRateLimit({ windowMs: 10 * 60_000, limit: 40, namespace: "peertube-report" });
+
+/** GET /v1/feed/peertube — authenticated, server-filtered PeerTube feed. */
+feedRouter.get("/peertube", peerTubeFeedLimiter, async (request, response) => {
+  const user = getAuthenticatedUser(request);
+  const account = await prisma.user.findFirst({
+    where: { id: user.id, deletedAt: null },
+    select: { ageTier: true }
+  });
+  if (!account) throw new HttpError(401, "User account is unavailable");
+  const feed = await getPeerTubeFeed({ ageTier: account.ageTier });
+  response.json(feed);
+});
+
+const peerTubeReportSchema = z.object({
+  videoId: z.string().trim().min(1).max(128).regex(/^[A-Za-z0-9_-]+$/),
+  instance: z.string().trim().min(1).max(253),
+  reason: z.string().trim().min(1).max(80).optional()
+});
+
+/** POST /v1/feed/peertube/report — logs a moderation flag for a PeerTube video. */
+feedRouter.post("/peertube/report", peerTubeReportLimiter, async (request, response) => {
+  const viewer = getAuthenticatedUser(request);
+  const input = peerTubeReportSchema.parse(request.body);
+  const instance = input.instance.toLowerCase().replace(/^https?:\/\//, "").replace(/\/.*$/, "").slice(0, 120);
+  if (!instance) throw new HttpError(400, "A valid PeerTube instance is required");
+  const targetId = `${instance}/${input.videoId}`.slice(0, 128);
+  await prisma.report.create({
+    data: {
+      reporterId: viewer.id,
+      targetType: "PEERTUBE",
+      targetId,
+      reason: input.reason ?? "PEERTUBE_REPORT"
+    }
+  });
+  response.status(201).json({ reported: true });
+});
 
 feedRouter.get("/", async (request, response) => {
   const userId = getAuthenticatedUser(request).id;

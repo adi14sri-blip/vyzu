@@ -157,7 +157,7 @@ authRouter.post("/signup", credentialLimiter, async (request, response) => {
           }
         }
       },
-      select: { id: true, username: true, displayName: true }
+      select: { id: true, username: true, displayName: true, ageTier: true, ageVerifiedAt: true }
     });
     await transaction.userSettings.create({ data: { userId: account.id } });
     return account;
@@ -175,7 +175,13 @@ authRouter.post("/signin", credentialLimiter, async (request, response) => {
     throw new HttpError(401, "Invalid email or password");
   }
   response.json({
-    user: { id: identity.user.id, username: identity.user.username, displayName: identity.user.displayName },
+    user: {
+      id: identity.user.id,
+      username: identity.user.username,
+      displayName: identity.user.displayName,
+      ageTier: identity.user.ageTier,
+      ageVerifiedAt: identity.user.ageVerifiedAt
+    },
     ...await createSession(identity.user)
   });
 });
@@ -205,6 +211,8 @@ authRouter.get("/me", authenticate, async (request, response) => {
       isVerified: true,
       isCreator: true,
       e2eePublicKey: true,
+      ageTier: true,
+      ageVerifiedAt: true,
       createdAt: true
     }
   });
