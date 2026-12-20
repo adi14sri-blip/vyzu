@@ -20,6 +20,9 @@ export const DEFAULT_PEERTUBE_INSTANCES: readonly string[] = [
 export const PEERTUBE_CACHE_TTL_SECONDS = 600;
 export const PEERTUBE_PAGE_SIZE = 12;
 export const PEERTUBE_MAX_FEED_ITEMS = 36;
+export const PEERTUBE_EMBED_QUERY = "title=0&warningTitle=0&peertubeLink=0&api=1";
+const PEERTUBE_EMBED_PATH_PREFIX = "/videos/embed/";
+const PEERTUBE_EMBED_ID_PATTERN = /^[A-Za-z0-9_-]{1,64}$/;
 
 /**
  * Sexual/explicit/adult terms that are always rejected for every age group,
@@ -129,6 +132,61 @@ export function parsePeerTubeInstances(raw: string | undefined | null): string[]
 export function getPeerTubeInstances(): string[] {
   const parsed = parsePeerTubeInstances(config.PEERTUBE_INSTANCES);
   return parsed.length ? parsed : [...DEFAULT_PEERTUBE_INSTANCES];
+}
+
+function toAllowedOriginSet(allowedOrigins: ReadonlySet<string> | readonly string[]): ReadonlySet<string> {
+  return allowedOrigins instanceof Set ? allowedOrigins : new Set(allowedOrigins);
+}
+
+/**
+ * Validate an iframe embed URL before it can ever be returned by the API.
+ * Only HTTPS, public-host PeerTube origins on the supplied allowlist are
+ * accepted, the path must be /videos/embed/<id>, and the query must be the
+ * exact privacy-preserving PeerTube embed parameter set.
+ */
+export function validatePeerTubeEmbedUrl(
+  raw: unknown,
+  allowedOrigins: ReadonlySet<string> | readonly string[] = getPeerTubeInstances()
+): string | null {
+  if (typeof raw !== "string" || !raw.trim()) return null;
+  try {
+    const url = new URL(raw.trim());
+    if (url.protocol !== "https:" || url.username || url.password || url.hash) return null;
+    if (!isPublicHostname(url.hostname)) return null;
+    if (!toAllowedOriginSet(allowedOrigins).has(url.origin)) return null;
+    if (!url.pathname.startsWith(PEERTUBE_EMBED_PATH_PREFIX)) return null;
+    const embedId = url.pathname.slice(PEERTUBE_EMBED_PATH_PREFIX.length);
+    if (!PEERTUBE_EMBED_ID_PATTERN.test(embedId)) return null;
+
+    const expected = new URLSearchParams(PEERTUBE_EMBED_QUERY);
+    const actualKeys = [...url.searchParams.keys()];
+    if (actualKeys.length !== expected.size) return null;
+    for (const [key, value] of expected) {
+      if (url.searchParams.getAll(key).length !== 1 || url.searchParams.get(key) !== value) return null;
+    }
+    // Rebuild from validated parts so the returned URL is always canonical.
+    return `${url.origin}${PEERTUBE_EMBED_PATH_PREFIX}${embedId}?${PEERTUBE_EMBED_QUERY}`;
+  } catch {
+    return null;
+  }
+}
+
+/** Build (and immediately validate) a safe PeerTube iframe URL for an allowlisted origin. */
+export function buildPeerTubeEmbedUrl(
+  instanceOrigin: string,
+  videoId: string,
+  allowedOrigins: ReadonlySet<string> | readonly string[] = getPeerTubeInstances()
+): string | null {
+  let originUrl: URL;
+  try {
+    originUrl = new URL(instanceOrigin);
+  } catch {
+    return null;
+  }
+  if (!safeHttpsUrl(originUrl.origin)) return null;
+  if (!PEERTUBE_EMBED_ID_PATTERN.test(videoId)) return null;
+  const candidate = `${originUrl.origin}${PEERTUBE_EMBED_PATH_PREFIX}${encodeURIComponent(videoId)}?${PEERTUBE_EMBED_QUERY}`;
+  return validatePeerTubeEmbedUrl(candidate, allowedOrigins);
 }
 
 export function getPeerTubeBlockedKeywords(): string[] {
@@ -323,7 +381,9 @@ export function normalizePeerTubeVideo(
   }
   if (!safeHttpsUrl(originUrl.origin)) return null;
   const instanceOriginNormalized = originUrl.origin;
-  const allowedOrigins = options.allowedOrigins ?? new Set([instanceOriginNormalized]);
+  // Default to the curated/config allowlist; callers (including tests) may
+  // supply an explicit allowlist, but an unlisted origin is always rejected.
+  const allowedOrigins = options.allowedOrigins ?? new Set(getPeerTubeInstances());
   if (!allowedOrigins.has(instanceOriginNormalized)) return null;
 
   const keywords = options.keywords ?? getPeerTubeBlockedKeywords();
@@ -343,7 +403,8 @@ export function normalizePeerTubeVideo(
   const tags = filtered.__tags as string[];
   const hostname = originUrl.hostname.toLowerCase();
   const watchUrl = `${instanceOriginNormalized}/w/${encodeURIComponent(rawUuid)}`;
-  const embedUrl = `${instanceOriginNormalized}/videos/embed/${encodeURIComponent(rawUuid)}`;
+  const embedUrl = buildPeerTubeEmbedUrl(instanceOriginNormalized, rawUuid, allowedOrigins);
+  if (!embedUrl) return null;
 
   const channelRecord = asRecord(filtered.channel);
   const accountRecord = asRecord(filtered.account);
@@ -464,23 +525,65 @@ export interface GetPeerTubeFeedOptions {
 }
 
 function cacheKey(ageTier: AgeTier): string {
-  return `vyzu:peertube:feed:v1:${ageTier}`;
+  return `vyzu:peertube:feed:v2:${ageTier}`;
 }
 
-async function readCache(ageTier: AgeTier): Promise<PeerTubeFeedItem[] | null> {
+/**
+ * Cached payloads are untrusted until re-validated: every item must still carry
+ * an allowlisted HTTPS embedUrl with the exact /videos/embed/ path and query,
+ * plus allowlisted HTTPS attribution/thumbnail URLs. Anything else is dropped.
+ */
+function sanitizeCachedPeerTubeItems(raw: unknown, allowedOrigins: ReadonlySet<string>): PeerTubeFeedItem[] | null {
+  if (!Array.isArray(raw)) return null;
+  const safeItems: PeerTubeFeedItem[] = [];
+  for (const entry of raw) {
+    const record = asRecord(entry);
+    if (record.source !== "peertube") continue;
+    const embedUrl = validatePeerTubeEmbedUrl(record.embedUrl, allowedOrigins);
+    if (!embedUrl) continue;
+    const watchUrl = safeHttpsUrl(record.watchUrl, allowedOrigins);
+    if (!watchUrl) continue;
+    const shareUrl = safeHttpsUrl(record.shareUrl, allowedOrigins) ?? watchUrl;
+    const thumbnailUrl = record.thumbnailUrl == null ? null : safeHttpsUrl(record.thumbnailUrl, allowedOrigins);
+    const item = entry as PeerTubeFeedItem;
+    const previewUrl = item.video?.previewUrl == null ? null : safeHttpsUrl(item.video.previewUrl, allowedOrigins);
+    safeItems.push({
+      ...item,
+      embedUrl,
+      watchUrl,
+      shareUrl,
+      thumbnailUrl,
+      video: {
+        ...item.video,
+        previewUrl
+      }
+    });
+  }
+  // If a non-empty cache contained only rejected entries, force a refetch.
+  if (raw.length > 0 && safeItems.length === 0) return null;
+  return safeItems;
+}
+
+async function readCache(ageTier: AgeTier, allowedOrigins: ReadonlySet<string>): Promise<PeerTubeFeedItem[] | null> {
   const key = cacheKey(ageTier);
   try {
     const raw = await redis.get(key);
     if (raw) {
       const parsed = JSON.parse(raw) as unknown;
-      if (Array.isArray(parsed)) return parsed as PeerTubeFeedItem[];
+      const safe = sanitizeCachedPeerTubeItems(parsed, allowedOrigins);
+      if (safe) return safe;
     }
   } catch {
     // Fall through to in-memory cache.
   }
   const memory = memoryCache.get(key);
-  if (memory && memory.expiresAt > Date.now()) return memory.items;
-  if (memory) memoryCache.delete(key);
+  if (memory && memory.expiresAt > Date.now()) {
+    const safe = sanitizeCachedPeerTubeItems(memory.items, allowedOrigins);
+    if (safe) return safe;
+    memoryCache.delete(key);
+  } else if (memory) {
+    memoryCache.delete(key);
+  }
   return null;
 }
 
@@ -537,19 +640,20 @@ export async function getPeerTubeFeed(options: GetPeerTubeFeedOptions): Promise<
     return { items: [], total: 0, source: "peertube", ageTier, reason: "UNDER_13_RESTRICTED" };
   }
 
-  const useCache = options.cache !== false;
-  if (useCache) {
-    const cached = await readCache(ageTier);
-    if (cached) {
-      return { items: cached, total: cached.length, source: "peertube", ageTier, cached: true };
-    }
-  }
-
   const instances = (options.instances ?? getPeerTubeInstances())
     .map((value) => parsePeerTubeInstances(value))
     .flat()
     .filter((origin, index, all) => all.indexOf(origin) === index);
   const allowedOrigins = new Set(instances);
+
+  const useCache = options.cache !== false;
+  if (useCache) {
+    const cached = await readCache(ageTier, allowedOrigins);
+    if (cached) {
+      return { items: cached, total: cached.length, source: "peertube", ageTier, cached: true };
+    }
+  }
+
   const keywords = options.keywords ?? getPeerTubeBlockedKeywords();
   const fetchImpl = options.fetchImpl ?? fetch;
 

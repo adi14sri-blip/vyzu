@@ -33,6 +33,7 @@ import { AppButton, Avatar, GlassSurface, Pill } from "../components/Primitives"
 import { AgeVerifierModal } from "./AgeVerifierModal";
 import { LiveRoomsSheet } from "./LiveRoomsSheet";
 import { ReelCommentsSheet, paletteFor } from "./ReelCommentsSheet";
+import { PeerTubePlayer } from "./PeerTubePlayer";
 import { ReelPlayer } from "./ReelPlayer";
 import { MotionSystem } from "../motion/MotionSystem";
 import {
@@ -133,11 +134,13 @@ export function ReelsScreen({
   const [guestQuota, setGuestQuota] = useState<GuestReelQuota | null>(null);
   const [guestBlocked, setGuestBlocked] = useState(false);
   const [ageGateVisible, setAgeGateVisible] = useState(false);
+  const [playingPeerId, setPlayingPeerId] = useState<string | null>(null);
   const [reportingId, setReportingId] = useState<string | null>(null);
   const [webStageHeight, setWebStageHeight] = useState(0);
 
   const heartScale = useSharedValue(0);
   const reelScrollRef = useRef<ComponentRef<typeof ScrollView>>(null);
+  const pendingPeerPlayRef = useRef<string | null>(null);
   const webStageRef = useRef<ComponentRef<typeof View>>(null);
   const socketRef = useRef<Socket | null>(null);
   const activeReelIdRef = useRef<string | null>(null);
@@ -307,6 +310,10 @@ export function ReelsScreen({
 
   useEffect(() => {
     activeReelIdRef.current = reel?.id ?? null;
+    // Moving to another Reel (or overlays closing) must never leave an old
+    // PeerTube iframe alive in the background: clear the active embed first.
+    setPlayingPeerId(null);
+    pendingPeerPlayRef.current = null;
     setPaused(false);
     setSpeed(1);
     setProgress(0);
@@ -414,6 +421,7 @@ export function ReelsScreen({
 
   useEffect(() => {
     if (!autoScroll || !reel || paused || clearMode || liveVisible || commentsPost || chatOpen) return;
+    if (reel.source === "peertube" && playingPeerId === reel.id) return;
     if (!authenticated && guestQuota?.requiresSignIn) return;
     const timer = setInterval(() => {
       const target = reels.length ? (index + 1) % reels.length : 0;
@@ -426,7 +434,7 @@ export function ReelsScreen({
       scrollReelsTo(target);
     }, 15_000);
     return () => clearInterval(timer);
-  }, [autoScroll, paused, clearMode, liveVisible, commentsPost, chatOpen, reels, index, reel, authenticated, guestQuota?.requiresSignIn, todayIds, prefs.reelsDailyLimit, scrollReelsTo]);
+  }, [autoScroll, paused, clearMode, liveVisible, commentsPost, chatOpen, reels, index, reel, authenticated, guestQuota?.requiresSignIn, todayIds, prefs.reelsDailyLimit, scrollReelsTo, playingPeerId]);
 
   const popHeart = () => {
     heartScale.value = withSequence(
@@ -554,22 +562,42 @@ export function ReelsScreen({
 
   const handleAgeVerified = useCallback((profile: UserProfile) => {
     onUserUpdate?.(profile);
+    if (profile.ageTier && profile.ageTier !== "UNVERIFIED" && profile.ageTier !== "UNDER_13") {
+      const pending = pendingPeerPlayRef.current;
+      pendingPeerPlayRef.current = null;
+      // Only start playback when the verified request still belongs to the
+      // Reel that is currently on screen.
+      if (pending && pending === activeReelIdRef.current) setPlayingPeerId(pending);
+    }
   }, [onUserUpdate]);
+
+  const closeAgeGate = useCallback(() => {
+    pendingPeerPlayRef.current = null;
+    setAgeGateVisible(false);
+  }, []);
 
   const handlePeerTubeTap = useCallback((target?: ReelItem | null) => {
     if (!target || target.source !== "peertube") return;
     if (!authenticated || !user || !user.ageTier || user.ageTier === "UNVERIFIED" || user.ageTier === "UNDER_13") {
+      pendingPeerPlayRef.current = target.id;
       setAgeGateVisible(true);
       return;
     }
-    if (target.watchUrl) void Linking.openURL(target.watchUrl).catch(() => onNotice("Could not open PeerTube."));
-  }, [authenticated, onNotice, user]);
+    setPlayingPeerId(target.id);
+  }, [authenticated, user]);
+
+  const openPeerTubeSource = useCallback((target: ReelItem) => {
+    if (target.watchUrl) {
+      void Linking.openURL(target.watchUrl).catch(() => onNotice("Could not open PeerTube for attribution."));
+    }
+  }, [onNotice]);
 
   const reportPeerTubeItem = useCallback(async (target: ReelItem) => {
     if (target.source !== "peertube" || reportingId) return;
     const videoId = target.videoId ?? target.externalId ?? "";
     const instance = target.instance ?? "";
     setReportingId(target.id);
+    setPlayingPeerId((current) => (current === target.id ? null : current));
     setReels((current) => current.filter((item) => item.id !== target.id));
     await rememberReportedPeerTubeId(target.id);
     try {
@@ -730,7 +758,12 @@ export function ReelsScreen({
     .numberOfTaps(1)
     .maxDuration(260)
     .runOnJS(true)
-    .onEnd(() => setPaused((value) => !value));
+    .onEnd(() => {
+      // PeerTube previews have their own Play control and an iframe once active;
+      // a grid tap must not flip the "Paused" badge or unmount the embed.
+      if (reel?.source === "peertube") return;
+      setPaused((value) => !value);
+    });
   const tap = Gesture.Exclusive(doubleTap, singleTap);
   const hold = Gesture.LongPress()
     .minDuration(260)
@@ -815,14 +848,26 @@ export function ReelsScreen({
         {reel ? (
           <GestureDetector gesture={composed}>
             <View style={StyleSheet.absoluteFill}>
-              <ReelPlayer
-                reel={reel}
-                active={!commentsPost && !liveVisible}
-                paused={paused || Boolean(commentsPost) || liveVisible}
-                speed={speed}
-                muted={muted}
-                onProgress={setProgress}
-              />
+              {reel.source === "peertube" ? (
+                <PeerTubePlayer
+                  key={reel.id}
+                  item={reel}
+                  variant="reel"
+                  playing={playingPeerId === reel.id}
+                  paused={paused || Boolean(commentsPost) || liveVisible || chatOpen || showTuner || clearMode || showLimitGate}
+                  onPlay={() => handlePeerTubeTap(reel)}
+                  onStop={() => setPlayingPeerId((current) => (current === reel.id ? null : current))}
+                />
+              ) : (
+                <ReelPlayer
+                  reel={reel}
+                  active={!commentsPost && !liveVisible}
+                  paused={paused || Boolean(commentsPost) || liveVisible}
+                  speed={speed}
+                  muted={muted}
+                  onProgress={setProgress}
+                />
+              )}
             </View>
           </GestureDetector>
         ) : (
@@ -958,13 +1003,18 @@ export function ReelsScreen({
               ) : null}
               <Pressable
                 onPress={() => {
-                  if (reel.source === "peertube") handlePeerTubeTap(reel);
+                  if (reel.source === "peertube") openPeerTubeSource(reel);
                   else setChatOpen(true);
                 }}
                 style={styles.railAction}
-                accessibilityLabel={reel.source === "peertube" ? "Open PeerTube source" : "Open reel sound info"}
+                accessibilityRole={reel.source === "peertube" ? "link" : "button"}
+                accessibilityLabel={reel.source === "peertube" ? "Open PeerTube source for license attribution" : "Open reel sound info"}
               >
-                <View style={styles.recordOuter}><View style={styles.recordInner}><Ionicons name="musical-note" size={13} color="#FFFFFF" /></View></View>
+                <View style={styles.recordOuter}>
+                  <View style={[styles.recordInner, reel.source === "peertube" && styles.recordInnerSource]}>
+                    <Ionicons name={reel.source === "peertube" ? "open-outline" : "musical-note"} size={reel.source === "peertube" ? 11 : 13} color="#FFFFFF" />
+                  </View>
+                </View>
                 <Text style={styles.railCount}>{reel.source === "peertube" ? "Source" : "Sound"}</Text>
               </Pressable>
             </View>
@@ -994,10 +1044,12 @@ export function ReelsScreen({
                   </View>
                 ) : null}
                 {reel.source === "peertube" ? (
-                  <Pressable onPress={() => handlePeerTubeTap(reel)} style={styles.peerTubePill} accessibilityLabel="Open this video on PeerTube">
-                    <Ionicons name="open-outline" size={13} color="#FFFFFF" />
-                    <Text style={styles.chatPillText}>Watch on PeerTube · {reel.instance ?? "external"}</Text>
-                  </Pressable>
+                  playingPeerId === reel.id ? null : (
+                    <Pressable onPress={() => handlePeerTubeTap(reel)} style={styles.peerTubePill} accessibilityRole="button" accessibilityLabel="Play this PeerTube video inside Vyzu">
+                      <Ionicons name="play-circle-outline" size={14} color="#FDE68A" />
+                      <Text style={styles.chatPillText}>Play in Vyzu · {reel.instance ?? "PeerTube"}</Text>
+                    </Pressable>
+                  )
                 ) : (
                   <Pressable onPress={() => setChatOpen(true)} style={styles.chatPill} accessibilityLabel="Open live chat">
                     <View style={styles.liveDot} />
@@ -1015,10 +1067,10 @@ export function ReelsScreen({
                   {reel.author.isVerified ? <Ionicons name="checkmark-circle" size={14} color={colors.cyan} /> : null}
                   {reel.source === "pixelfed" ? <View style={styles.sourceBadge}><Text style={styles.sourceBadgeText}>Pixelfed</Text></View> : null}
                   {reel.source === "peertube" ? (
-                    <Pressable onPress={() => handlePeerTubeTap(reel)} style={styles.peerTubeBadge} accessibilityLabel="PeerTube video attribution">
+                    <View style={styles.peerTubeBadge} accessibilityLabel="PeerTube video attribution">
                       <Ionicons name="play-circle-outline" size={11} color="#FDE68A" />
                       <Text style={styles.peerTubeBadgeText}>{reel.attribution ?? `@${reel.author.displayName} · via PeerTube`}</Text>
-                    </Pressable>
+                    </View>
                   ) : null}
                   {!reel.author.isSelf && reel.source !== "peertube" ? (
                     <Pressable onPress={() => toggleFollow(reel)} style={[styles.followPill, reel.following && styles.followingPill]}>
@@ -1173,7 +1225,7 @@ export function ReelsScreen({
         currentTier={user?.ageTier}
         authenticated={authenticated}
         onSignIn={onSignIn}
-        onClose={() => setAgeGateVisible(false)}
+        onClose={closeAgeGate}
         onVerified={handleAgeVerified}
       />
     </View>
@@ -1231,6 +1283,7 @@ const styles = StyleSheet.create({
   followBadgeActive: { backgroundColor: colors.violet },
   recordOuter: { width: 38, height: 38, borderRadius: 19, backgroundColor: "rgba(9,9,11,0.55)", borderWidth: 1, borderColor: "rgba(255,255,255,0.55)", alignItems: "center", justifyContent: "center" },
   recordInner: { width: 25, height: 25, borderRadius: 13, backgroundColor: "#7C3AED", alignItems: "center", justifyContent: "center" },
+  recordInnerSource: { width: 23, height: 23, borderRadius: 12, backgroundColor: "rgba(124,58,237,0.72)" },
   reelBottom: { position: "absolute", left: 14, right: 68, bottom: 14, zIndex: 7 },
   creatorRow: { flexDirection: "row", alignItems: "center", gap: 7, marginBottom: 8 },
   creatorHandle: { color: "#FFFFFF", fontSize: 13, fontWeight: "800", textShadowColor: "#000000", textShadowRadius: 6 },

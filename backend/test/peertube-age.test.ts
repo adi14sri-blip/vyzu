@@ -10,6 +10,8 @@ const peertube = require("../src/peertube.service") as typeof import("../src/pee
 const age = require("../src/age.service") as typeof import("../src/age.service");
 
 const ORIGIN = "https://peertube.example";
+const ALLOWED = new Set([ORIGIN]);
+const EMBED_QUERY = "title=0&warningTitle=0&peertubeLink=0&api=1";
 
 function video(overrides: Record<string, unknown> = {}) {
   return {
@@ -49,7 +51,7 @@ test("PeerTube always rejects nsfw, non-zero nsfwFlags (1/2/3), and blocked keyw
 
 test("UNDER_13 is blocked, UNVERIFIED defaults to strict safe categories, and TEEN filters non-safe categories", () => {
   assert.equal(peertube.isPeerTubeVideoAllowed(video(), "UNDER_13"), false);
-  assert.equal(peertube.normalizePeerTubeVideo(video(), ORIGIN, "UNDER_13"), null);
+  assert.equal(peertube.normalizePeerTubeVideo(video(), ORIGIN, "UNDER_13", { allowedOrigins: ALLOWED }), null);
 
   const safe = video({ category: { id: 13, label: "Education" } });
   const people = video({ category: { id: 8, label: "People" } });
@@ -66,14 +68,14 @@ test("UNDER_13 is blocked, UNVERIFIED defaults to strict safe categories, and TE
 });
 
 test("PeerTube items normalize into the Vyzu reel/feed shape with attribution and safe URLs", () => {
-  const item = peertube.normalizePeerTubeVideo(video(), ORIGIN, "ADULT_18_PLUS");
+  const item = peertube.normalizePeerTubeVideo(video(), ORIGIN, "ADULT_18_PLUS", { allowedOrigins: ALLOWED });
   assert.ok(item);
   assert.equal(item.source, "peertube");
   assert.equal(item.title, "Exploring the night sky");
   assert.equal(item.descriptionSnippet, "A calm science walkthrough.");
   assert.equal(item.thumbnailUrl, `${ORIGIN}/lazy-static/thumbnails/cover.jpg`);
   assert.equal(item.watchUrl, `${ORIGIN}/w/abc-123`);
-  assert.equal(item.embedUrl, `${ORIGIN}/videos/embed/abc-123`);
+  assert.equal(item.embedUrl, `${ORIGIN}/videos/embed/abc-123?${EMBED_QUERY}`);
   assert.equal(item.shareUrl, item.watchUrl);
   assert.equal(item.duration, 312);
   assert.equal(item.channel.displayName, "Star Lab");
@@ -88,11 +90,61 @@ test("PeerTube items normalize into the Vyzu reel/feed shape with attribution an
   const hostile = peertube.normalizePeerTubeVideo(
     video({ thumbnailPath: "http://127.0.0.1/secret.jpg" }),
     ORIGIN,
-    "ADULT_18_PLUS"
+    "ADULT_18_PLUS",
+    { allowedOrigins: ALLOWED }
   );
   assert.ok(hostile);
   assert.equal(hostile.thumbnailUrl, null);
   assert.equal(hostile.watchUrl.startsWith(ORIGIN), true);
+  assert.equal(hostile.embedUrl, `${ORIGIN}/videos/embed/abc-123?${EMBED_QUERY}`);
+});
+
+test("PeerTube embedUrl is always an allowlisted HTTPS /videos/embed/ URL and rejects unsafe variants", () => {
+  assert.equal(peertube.validatePeerTubeEmbedUrl(undefined, ALLOWED), null);
+  assert.equal(peertube.validatePeerTubeEmbedUrl("", ALLOWED), null);
+
+  // Generated URLs pass validation and satisfy every embed invariant.
+  const safe = peertube.validatePeerTubeEmbedUrl(`${ORIGIN}/videos/embed/abc-123?${EMBED_QUERY}`, ALLOWED);
+  assert.equal(safe, `${ORIGIN}/videos/embed/abc-123?${EMBED_QUERY}`);
+  const parsed = new URL(safe!);
+  assert.equal(parsed.protocol, "https:");
+  assert.equal(parsed.origin, ORIGIN);
+  assert.equal(parsed.pathname.startsWith("/videos/embed/"), true);
+  assert.equal(parsed.searchParams.get("title"), "0");
+  assert.equal(parsed.searchParams.get("warningTitle"), "0");
+  assert.equal(parsed.searchParams.get("peertubeLink"), "0");
+  assert.equal(parsed.searchParams.get("api"), "1");
+
+  // Non-HTTPS, unlisted origins, wrong paths, non-canonical queries, hashes and credentials are rejected.
+  const rejected = [
+    `http://peertube.example/videos/embed/abc-123?${EMBED_QUERY}`,
+    `https://evil.example/videos/embed/abc-123?${EMBED_QUERY}`,
+    `https://peertube.example.evil.example/videos/embed/abc-123?${EMBED_QUERY}`,
+    `https://user:pass@peertube.example/videos/embed/abc-123?${EMBED_QUERY}`,
+    `https://127.0.0.1/videos/embed/abc-123?${EMBED_QUERY}`,
+    `${ORIGIN}/videos/watch/abc-123?${EMBED_QUERY}`,
+    `${ORIGIN}/videos/embed/abc-123`,
+    `${ORIGIN}/videos/embed/abc-123?title=0&warningTitle=0&peertubeLink=0`,
+    `${ORIGIN}/videos/embed/abc-123?${EMBED_QUERY}&autoplay=1`,
+    `${ORIGIN}/videos/embed/abc-123?title=1&warningTitle=0&peertubeLink=0&api=1`,
+    `${ORIGIN}/videos/embed/abc-123/extra?${EMBED_QUERY}`,
+    `${ORIGIN}/videos/embed/abc-123?${EMBED_QUERY}#fragment`,
+    `${ORIGIN}/videos/embed/..%2Fwatch?${EMBED_QUERY}`
+  ];
+  for (const candidate of rejected) {
+    assert.equal(peertube.validatePeerTubeEmbedUrl(candidate, ALLOWED), null, candidate);
+  }
+
+  // The normalizer defaults to the curated allowlist, so an arbitrary instance never produces an embed.
+  assert.equal(peertube.normalizePeerTubeVideo(video(), "https://unlisted.example", "ADULT_18_PLUS"), null);
+  assert.equal(peertube.normalizePeerTubeVideo(video(), ORIGIN, "ADULT_18_PLUS"), null);
+  assert.equal(peertube.buildPeerTubeEmbedUrl("https://unlisted.example", "abc-123", ALLOWED), null);
+  assert.equal(peertube.buildPeerTubeEmbedUrl(ORIGIN, "../watch", ALLOWED), null);
+  for (const curated of peertube.getPeerTubeInstances()) {
+    const built = peertube.buildPeerTubeEmbedUrl(curated, "abc-123");
+    assert.ok(built, curated);
+    assert.equal(peertube.validatePeerTubeEmbedUrl(built, peertube.getPeerTubeInstances()), built);
+  }
 });
 
 test("instance parsing only accepts clean public HTTPS origins and falls back to safe defaults", () => {
@@ -139,6 +191,14 @@ test("PeerTube feed blocks UNDER_13 without fetching and filters/caches safe nor
   assert.deepEqual(strict.items.map((item) => item.videoId), ["abc-123"]);
   assert.equal(strict.items[0]?.source, "peertube");
   assert.equal(strict.items[0]?.instance, "peertube.example");
+  assert.equal(strict.items[0]?.embedUrl, `${ORIGIN}/videos/embed/abc-123?${EMBED_QUERY}`);
+  for (const item of [...strict.items, ...(await peertube.getPeerTubeFeed({ ageTier: "ADULT_18_PLUS", fetchImpl: mockFetch, instances: [ORIGIN], cache: false })).items]) {
+    assert.ok(peertube.validatePeerTubeEmbedUrl(item.embedUrl, [ORIGIN]), item.id);
+    const embed = new URL(item.embedUrl);
+    assert.equal(embed.protocol, "https:");
+    assert.equal(embed.origin, ORIGIN);
+    assert.equal(embed.pathname.startsWith("/videos/embed/"), true);
+  }
 
   const adult = await peertube.getPeerTubeFeed({ ageTier: "ADULT_18_PLUS", fetchImpl: mockFetch, instances: [ORIGIN], cache: false });
   assert.deepEqual(adult.items.map((item) => item.videoId).sort(), ["abc-123", "category-video"]);
