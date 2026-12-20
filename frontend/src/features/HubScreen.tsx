@@ -5,6 +5,7 @@ import { LinearGradient } from "expo-linear-gradient";
 import Animated, { FadeInDown } from "react-native-reanimated";
 import { AppButton, Avatar, GlassSurface, Pill, SectionHeading } from "../components/Primitives";
 import { colors, radius, spacing } from "../theme/tokens";
+import { webVerticalScrollStyle } from "../theme/web-scroll";
 
 type HubSection = "For you" | "Groups" | "Marketplace" | "Events";
 
@@ -49,7 +50,7 @@ export function HubScreen({ onNotice }: { onNotice: (message: string) => void })
     ((section === "For you" || section === "Marketplace") && visibleListings.length > 0) ||
     ((section === "For you" || section === "Events") && visibleEvents.length > 0);
   return (
-    <ScrollView style={styles.root} contentContainerStyle={[styles.content, { maxWidth, paddingHorizontal: Math.max(10, Math.min(spacing.md, width * 0.05)) }]} showsVerticalScrollIndicator={false}>
+    <ScrollView style={[styles.root, webVerticalScrollStyle]} contentContainerStyle={[styles.content, { maxWidth, paddingHorizontal: Math.max(10, Math.min(spacing.md, width * 0.05)) }]} showsVerticalScrollIndicator>
       <View style={styles.header}>
         <View><Text style={styles.overline}>YOUR LITTLE CORNER OF</Text><Text style={styles.title}>The Hub <Text style={{ color: colors.violetLight }}>✳</Text></Text></View>
         <Pressable
@@ -141,7 +142,7 @@ export function HubScreen({ onNotice }: { onNotice: (message: string) => void })
 }
 
 const styles = StyleSheet.create({
-  root: { flex: 1, backgroundColor: "transparent" },
+  root: { flex: 1, minHeight: 0, backgroundColor: "transparent" },
   content: { alignSelf: "center", width: "100%", padding: spacing.md, paddingTop: 18, gap: 12 },
   header: { flexDirection: "row", alignItems: "flex-end", justifyContent: "space-between" },
   overline: { color: colors.textQuiet, fontSize: 8, letterSpacing: 1.7, fontWeight: "700", marginBottom: 5 },

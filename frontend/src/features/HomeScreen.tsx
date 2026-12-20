@@ -1,7 +1,9 @@
-import { useEffect, useMemo, useState } from "react";
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
+  FlatList,
   Image,
   Linking,
+  Platform,
   Pressable,
   ScrollView,
   StyleSheet,
@@ -9,7 +11,10 @@ import {
   TextInput,
   View,
   useWindowDimensions,
-  type ImageStyle
+  type ImageStyle,
+  type ListRenderItemInfo,
+  type NativeScrollEvent,
+  type NativeSyntheticEvent
 } from "react-native";
 import { Ionicons } from "@expo/vector-icons";
 import { LinearGradient } from "expo-linear-gradient";
@@ -30,6 +35,7 @@ import {
 } from "../services/api";
 import { usePreferences } from "../services/preferences";
 import { colors, radius, spacing } from "../theme/tokens";
+import { webVerticalScrollStyle } from "../theme/web-scroll";
 
 const postArts = [
   { colors: ["#231047", "#4C1D95", "#0E7490"], line: "A little\nmore color.", label: "NOTES FROM MAYA’S STUDIO", tag: "CREATIVE LIFE" },
@@ -63,7 +69,7 @@ function StoryRail({ onStory }: { onStory: (name: string) => void }) {
   );
 }
 
-function PostCard({
+const PostCard = memo(function PostCard({
   post,
   index,
   authenticated,
@@ -176,7 +182,7 @@ function PostCard({
       </GlassSurface>
     </Animated.View>
   );
-}
+});
 
 export function HomeScreen({
   user,
@@ -189,6 +195,7 @@ export function HomeScreen({
   onCreate,
   onInbox,
   onOpenSettings,
+  onSignIn,
   onUserUpdate
 }: {
   user: UserProfile | null;
@@ -201,6 +208,7 @@ export function HomeScreen({
   onCreate: () => void;
   onInbox: () => void;
   onOpenSettings: () => void;
+  onSignIn: () => void;
   onUserUpdate?: (user: UserProfile) => void;
 }) {
   const [searchOpen, setSearchOpen] = useState(false);
@@ -209,9 +217,46 @@ export function HomeScreen({
   const [peerTubeItems, setPeerTubeItems] = useState<ReelItem[]>([]);
   const [ageGateVisible, setAgeGateVisible] = useState(false);
   const [reportingPeerId, setReportingPeerId] = useState<string | null>(null);
+  const listRef = useRef<FlatList<FeedPost>>(null);
+  const scrollOffsetRef = useRef(0);
+  const viewportHeightRef = useRef(0);
   const { prefs } = usePreferences();
   const { width } = useWindowDimensions();
   const maxWidth = width > 800 ? 680 : 620;
+
+  // Keyboard scrolling for desktop web (Arrow keys + Page keys).
+  useEffect(() => {
+    if (Platform.OS !== "web") return;
+    const handleKeyDown = (event: KeyboardEvent) => {
+      const target = event.target as HTMLElement | null;
+      if (target && (target.tagName === "INPUT" || target.tagName === "TEXTAREA" || target.isContentEditable)) return;
+      if (document.querySelector('[aria-modal="true"], [role="dialog"]')) return;
+      const page = Math.max(120, (viewportHeightRef.current || window.innerHeight) * 0.86);
+      let delta = 0;
+      if (event.key === "ArrowDown") delta = 120;
+      else if (event.key === "ArrowUp") delta = -120;
+      else if (event.key === "PageDown") delta = page;
+      else if (event.key === "PageUp") delta = -page;
+      else return;
+      event.preventDefault();
+      listRef.current?.scrollToOffset({
+        offset: Math.max(0, scrollOffsetRef.current + delta),
+        animated: true
+      });
+    };
+    window.addEventListener("keydown", handleKeyDown);
+    return () => window.removeEventListener("keydown", handleKeyDown);
+  }, []);
+
+  const handleListScroll = useCallback((event: NativeSyntheticEvent<NativeScrollEvent>) => {
+    scrollOffsetRef.current = event.nativeEvent.contentOffset.y;
+  }, []);
+
+  const renderPost = useCallback(({ item, index }: ListRenderItemInfo<FeedPost>) => (
+    <PostCard post={item} index={index} authenticated={authenticated} onComment={onComment} onNotice={onNotice} />
+  ), [authenticated, onComment, onNotice]);
+
+  const keyExtractor = useCallback((item: FeedPost) => item.id, []);
 
   useEffect(() => {
     if (!authenticated || !user || user.ageTier === "UNDER_13") {
@@ -251,20 +296,25 @@ export function HomeScreen({
       setReportingPeerId(null);
     }
   };
-  const basePosts = posts.length ? posts : authenticated ? [] : demoPosts;
-  const displayPosts = feedFilter === "topics"
-    ? basePosts.filter((post) => /#\w+/.test(post.caption ?? ""))
-    : basePosts;
+  const basePosts = useMemo(() => (posts.length ? posts : authenticated ? [] : demoPosts), [posts, authenticated]);
+  const displayPosts = useMemo(
+    () => (feedFilter === "topics" ? basePosts.filter((post) => /#\w+/.test(post.caption ?? "")) : basePosts),
+    [basePosts, feedFilter]
+  );
   const normalizedQuery = searchQuery.trim().toLocaleLowerCase();
-  const filteredPosts = normalizedQuery
-    ? displayPosts.filter((post) =>
-        [post.caption, post.author.displayName, post.author.username]
-          .some((value) => value?.toLocaleLowerCase().includes(normalizedQuery))
-      )
-    : displayPosts;
-  return (
-    <>
-    <ScrollView style={styles.page} contentContainerStyle={[styles.pageContent, { maxWidth, gap: prefs.density === "compact" ? 11 : prefs.density === "airy" ? 20 : 15, paddingHorizontal: Math.max(10, Math.min(spacing.md, width * 0.05)) }]} showsVerticalScrollIndicator={false}>
+  const filteredPosts = useMemo(
+    () => (normalizedQuery
+      ? displayPosts.filter((post) =>
+          [post.caption, post.author.displayName, post.author.username]
+            .some((value) => value?.toLocaleLowerCase().includes(normalizedQuery))
+        )
+      : displayPosts),
+    [displayPosts, normalizedQuery]
+  );
+  const headerGap = prefs.density === "compact" ? 11 : prefs.density === "airy" ? 20 : 15;
+
+  const listHeader = (
+    <View style={[styles.headerStack, { gap: headerGap, marginBottom: 11 }]}>
       <View style={styles.topBar}>
         <BrandHeader subtitle={authenticated ? `Good to see you, ${user?.displayName.split(" ")[0] ?? "friend"}` : "A little more you, every day"} />
         <View style={styles.topActions}>
@@ -299,11 +349,11 @@ export function HomeScreen({
         </View>
       ) : null}
       {!authenticated ? (
-        <Pressable onPress={() => onNotice("This is a read-only preview. Sign in to connect your account.")} style={styles.previewBanner}>
+        <Pressable onPress={onSignIn} style={styles.previewBanner} accessibilityRole="button" accessibilityLabel="Preview mode. Sign in to verify age and unlock live PeerTube videos">
           <LinearGradient colors={["rgba(124,58,237,0.18)", "rgba(6,182,212,0.09)"]} style={StyleSheet.absoluteFill} />
           <Ionicons name="sparkles" size={16} color={colors.violetLight} />
-          <Text style={styles.previewBannerText}>You’re exploring Vyzu <Text style={{ color: colors.textMuted }}>· sample stories & posts</Text></Text>
-          <Ionicons name="chevron-forward" size={15} color={colors.textQuiet} />
+          <Text style={styles.previewBannerText}>Preview mode · Sign in to verify age &amp; unlock live PeerTube videos</Text>
+          <View style={styles.previewSignIn}><Text style={styles.previewSignInText}>Sign in</Text></View>
         </Pressable>
       ) : null}
       <View style={styles.storySection}>
@@ -399,7 +449,11 @@ export function HomeScreen({
           </ScrollView>
         </View>
       ) : null}
-      {filteredPosts.map((post, index) => <PostCard key={post.id} post={post} index={index} authenticated={authenticated} onComment={onComment} onNotice={onNotice} />)}
+    </View>
+  );
+
+  const listFooter = (
+    <View style={[styles.headerStack, { gap: headerGap, marginTop: filteredPosts.length ? 0 : 11 }]}>
       {normalizedQuery && !filteredPosts.length ? (
         <View style={styles.emptyFeed}><Ionicons name="search-outline" size={25} color={colors.violetLight} /><Text style={styles.emptyFeedTitle}>No matches yet</Text><Text style={styles.emptyFeedCopy}>Try another post caption or creator name.</Text></View>
       ) : null}
@@ -416,10 +470,36 @@ export function HomeScreen({
         <Ionicons name="chevron-forward" size={16} color={colors.textQuiet} />
       </GlassCard>
       <View style={{ height: 24 }} />
-    </ScrollView>
+    </View>
+  );
+
+  return (
+    <>
+    <FlatList
+      ref={listRef}
+      data={filteredPosts}
+      renderItem={renderPost}
+      keyExtractor={keyExtractor}
+      style={[styles.page, webVerticalScrollStyle]}
+      contentContainerStyle={[styles.pageContent, { maxWidth, paddingHorizontal: Math.max(10, Math.min(spacing.md, width * 0.05)) }]}
+      showsVerticalScrollIndicator
+      onScroll={handleListScroll}
+      onLayout={(event) => { viewportHeightRef.current = event.nativeEvent.layout.height; }}
+      scrollEventThrottle={16}
+      ListHeaderComponent={listHeader}
+      ListFooterComponent={listFooter}
+      initialNumToRender={4}
+      maxToRenderPerBatch={6}
+      windowSize={7}
+      updateCellsBatchingPeriod={40}
+      removeClippedSubviews={false}
+      keyboardShouldPersistTaps="handled"
+    />
     <AgeVerifierModal
       visible={ageGateVisible}
       currentTier={user?.ageTier}
+      authenticated={authenticated}
+      onSignIn={onSignIn}
       onClose={() => setAgeGateVisible(false)}
       onVerified={(profile) => onUserUpdate?.(profile)}
     />
@@ -428,16 +508,19 @@ export function HomeScreen({
 }
 
 const styles = StyleSheet.create({
-  page: { flex: 1, backgroundColor: "transparent" },
-  pageContent: { width: "100%", alignSelf: "center", paddingHorizontal: spacing.md, paddingTop: 10, paddingBottom: 28, gap: 15 },
+  page: { flex: 1, minHeight: 0, backgroundColor: "transparent" },
+  pageContent: { width: "100%", alignSelf: "center", paddingTop: 10, paddingBottom: 28 },
+  headerStack: { width: "100%" },
   topBar: { flexDirection: "row", alignItems: "center", justifyContent: "space-between", paddingBottom: 6 },
   topActions: { flexDirection: "row", gap: 9 },
   iconButton: { width: 40, height: 40, borderRadius: 14, alignItems: "center", justifyContent: "center", backgroundColor: colors.surface, borderColor: colors.border, borderWidth: 1 },
   searchField: { minHeight: 44, flexDirection: "row", alignItems: "center", gap: 9, paddingHorizontal: 13, borderRadius: 14, backgroundColor: colors.surface, borderWidth: 1, borderColor: colors.borderStrong },
   searchInput: { flex: 1, color: colors.text, fontSize: 12, paddingVertical: 9, outlineWidth: 0 },
   notificationDot: { position: "absolute", right: 9, top: 8, width: 7, height: 7, borderRadius: 4, backgroundColor: colors.rose, borderColor: colors.background, borderWidth: 1 },
-  previewBanner: { minHeight: 40, overflow: "hidden", borderWidth: 1, borderColor: "rgba(124,58,237,0.19)", borderRadius: 13, paddingHorizontal: 12, flexDirection: "row", alignItems: "center", gap: 8 },
-  previewBannerText: { flex: 1, color: colors.text, fontSize: 11, fontWeight: "600" },
+  previewBanner: { minHeight: 44, overflow: "hidden", borderWidth: 1, borderColor: "rgba(124,58,237,0.28)", borderRadius: 13, paddingHorizontal: 12, flexDirection: "row", alignItems: "center", gap: 8 },
+  previewBannerText: { flex: 1, color: colors.text, fontSize: 11, lineHeight: 15, fontWeight: "600" },
+  previewSignIn: { paddingHorizontal: 10, paddingVertical: 6, borderRadius: 99, backgroundColor: colors.violet },
+  previewSignInText: { color: "#FFFFFF", fontSize: 9.5, fontWeight: "800" },
   storySection: { gap: 0 },
   storyCard: { paddingVertical: 6, borderRadius: radius.md },
   storyRail: { paddingHorizontal: 12, gap: 15 },

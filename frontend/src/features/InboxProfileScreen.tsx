@@ -52,6 +52,7 @@ import { summarizeWithLocalModel } from "../services/local-ai";
 import { usePreferences } from "../services/preferences";
 import { isSpeechSupported, SPEECH_LANGS, startDictation } from "../services/speech";
 import { colors, spacing } from "../theme/tokens";
+import { webVerticalScrollStyle } from "../theme/web-scroll";
 
 type ViewMode = "inbox" | "profile";
 type SourceFilter = "all" | "unread" | "requests" | InboxSource;
@@ -1032,8 +1033,9 @@ export function InboxProfileScreen({
 
         <ScrollView
           ref={threadScrollRef}
+          style={[styles.threadScroll, webVerticalScrollStyle]}
           contentContainerStyle={styles.messageList}
-          showsVerticalScrollIndicator={false}
+          showsVerticalScrollIndicator
           onContentSizeChange={() => threadScrollRef.current?.scrollToEnd({ animated: false })}
         >
           {!visibleMessages.length ? (
@@ -1207,9 +1209,9 @@ export function InboxProfileScreen({
     <View style={[styles.root, isSplit && styles.splitRoot]}>
       <View style={isSplit ? styles.splitList : styles.splitListFull}>
       <ScrollView
-        style={styles.root}
+        style={[styles.root, webVerticalScrollStyle]}
         contentContainerStyle={[styles.content, { maxWidth: isSplit ? 430 : maxWidth, paddingHorizontal: Math.max(10, Math.min(spacing.md, width * 0.04)) }]}
-        showsVerticalScrollIndicator={false}
+        showsVerticalScrollIndicator
         refreshControl={authenticated ? <RefreshControl refreshing={refreshing} onRefresh={() => void refreshAll()} tintColor={colors.violetLight} /> : undefined}
       >
         <View style={styles.inboxHeader}>
@@ -1592,7 +1594,7 @@ export function InboxProfileScreen({
               <Text style={styles.vanishText}>Disappearing messages · 24 hours</Text>
               <View style={[styles.toggle, vanishMode && styles.toggleOn]}>{vanishMode ? <View style={styles.toggleKnobOn} /> : <View style={styles.toggleKnob} />}</View>
             </Pressable>
-            <ScrollView style={styles.peopleResults} keyboardShouldPersistTaps="handled">
+            <ScrollView style={[styles.peopleResults, webVerticalScrollStyle]} keyboardShouldPersistTaps="handled">
               {searchingUsers ? (
                 <Text style={styles.loadingText}>Searching people…</Text>
               ) : newChatQuery.trim().length < 2 ? (
@@ -1732,7 +1734,7 @@ function IntegrationSetupSheet({
             </View>
             <Pressable onPress={onClose} style={styles.backButton}><Ionicons name="close" size={18} color={colors.text} /></Pressable>
           </View>
-          <ScrollView style={styles.setupScroll} showsVerticalScrollIndicator={false} keyboardShouldPersistTaps="handled">
+          <ScrollView style={[styles.setupScroll, webVerticalScrollStyle]} showsVerticalScrollIndicator keyboardShouldPersistTaps="handled">
             {statuses.map((status) => {
               const theme = sourceTheme[status.id];
               const tone = integrationTone(status);
@@ -1885,7 +1887,8 @@ function IntegrationSetupSheet({
 }
 
 const styles = StyleSheet.create({
-  root: { flex: 1, backgroundColor: "transparent" },
+  root: { flex: 1, minHeight: 0, backgroundColor: "transparent" },
+  threadScroll: { flex: 1, minHeight: 0 },
   content: { alignSelf: "center", width: "100%", padding: spacing.md, paddingTop: 16 },
   inboxHeader: { flexDirection: "row", alignItems: "center", justifyContent: "space-between", marginBottom: 15 },
   headerActions: { flexDirection: "row", alignItems: "center", gap: 10 },
@@ -1893,9 +1896,9 @@ const styles = StyleSheet.create({
   aiPillOn: { backgroundColor: "rgba(6,182,212,0.10)", borderColor: "rgba(6,182,212,0.28)" },
   aiPillText: { color: colors.textMuted, fontSize: 9, fontWeight: "700" },
   splitRoot: { flexDirection: "row", width: "100%", maxWidth: 1180, alignSelf: "center" },
-  splitList: { width: 392, borderRightWidth: 1, borderRightColor: colors.border },
-  splitListFull: { flex: 1 },
-  splitThread: { flex: 1, minWidth: 0 },
+  splitList: { width: 392, minHeight: 0, borderRightWidth: 1, borderRightColor: colors.border },
+  splitListFull: { flex: 1, minHeight: 0 },
+  splitThread: { flex: 1, minHeight: 0, minWidth: 0 },
   splitEmpty: { flex: 1, alignItems: "center", justifyContent: "center", padding: 30, gap: 8 },
   splitEmptyIcon: { width: 54, height: 54, borderRadius: 19, alignItems: "center", justifyContent: "center", backgroundColor: "rgba(124,58,237,0.12)", borderWidth: 1, borderColor: "rgba(167,139,250,0.22)", marginBottom: 3 },
   topicBar: { paddingHorizontal: 12, paddingTop: 9, paddingBottom: 7, borderBottomWidth: 1, borderBottomColor: colors.border, backgroundColor: "rgba(9,9,11,0.35)" },

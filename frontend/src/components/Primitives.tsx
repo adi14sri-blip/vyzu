@@ -2,6 +2,7 @@ import { useState } from "react";
 import {
   ActivityIndicator,
   Image,
+  Platform,
   Pressable,
   StyleSheet,
   Text,
@@ -95,13 +96,17 @@ export function GlassSurface({
 }: React.PropsWithChildren<{ style?: StyleProp<ViewStyle>; intensity?: number }>) {
   return (
     <View style={[styles.glassSurface, style]}>
-      <BlurView
-        intensity={intensity}
-        tint="dark"
-        blurMethod="dimezisBlurViewSdk31Plus"
-        pointerEvents="none"
-        style={StyleSheet.absoluteFill}
-      />
+      {/* Backdrop-filter blur is very expensive inside Safari scrolling lists.
+          Web keeps the same layered gradient/glass look without live blur. */}
+      {Platform.OS === "web" ? null : (
+        <BlurView
+          intensity={intensity}
+          tint="dark"
+          blurMethod="dimezisBlurViewSdk31Plus"
+          pointerEvents="none"
+          style={StyleSheet.absoluteFill}
+        />
+      )}
       <LinearGradient
         colors={["rgba(124,58,237,0.12)", "rgba(255,255,255,0.035)", "rgba(6,182,212,0.08)"]}
         start={{ x: 0, y: 0 }}

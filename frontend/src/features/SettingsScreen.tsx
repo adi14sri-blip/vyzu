@@ -25,6 +25,7 @@ import {
   VYZU_BACKUP_MIME
 } from "../services/local-vault";
 import { colors, radius, spacing, themeMeta } from "../theme/tokens";
+import { webVerticalScrollStyle } from "../theme/web-scroll";
 import type { UserProfile } from "../services/api";
 
 const DENSITIES: Array<{ id: Density; label: string }> = [
@@ -295,7 +296,7 @@ export function SettingsScreen({
               <Ionicons name="close" size={19} color={colors.textMuted} />
             </Pressable>
           </View>
-          <ScrollView showsVerticalScrollIndicator={false} contentContainerStyle={styles.content} keyboardShouldPersistTaps="handled">
+          <ScrollView style={[styles.settingsScroll, webVerticalScrollStyle]} showsVerticalScrollIndicator contentContainerStyle={styles.content} keyboardShouldPersistTaps="handled">
 
             <Text style={styles.sectionLabel}>THEME</Text>
             <View style={styles.themeGrid}>
@@ -398,6 +399,7 @@ export function SettingsScreen({
                 <View style={{ flex: 1, minWidth: 0 }}>
                   <Text style={styles.rowTitle}>Encrypted local vault</Text>
                   <Text style={styles.rowHint}>Messages, drafts, Saved Vault notes, preferences and your @username profile snapshot are encrypted with AES-GCM-256 before local writes, so cached data is unreadable raw text. Authentication stays server-validated.</Text>
+                  <Text style={styles.vaultWebNote}>On web browsers, Vyzu stores the encrypted vault automatically in the browser’s private IndexedDB — no system folder-permission popup is needed.</Text>
                   <Text style={styles.vaultStatusText}>{vaultUpdatedAt ? `Active · last mirrored ${new Date(vaultUpdatedAt).toLocaleString()}` : "Active · waiting for your first sync"}</Text>
                 </View>
               </View>
@@ -576,7 +578,8 @@ export function SettingsScreen({
 
 const styles = StyleSheet.create({
   overlay: { flex: 1, backgroundColor: "rgba(0,0,0,0.72)", justifyContent: "flex-end", alignItems: "center" },
-  sheet: { borderTopLeftRadius: 28, borderTopRightRadius: 28, paddingHorizontal: 18, paddingBottom: 10, alignSelf: "center" },
+  sheet: { borderTopLeftRadius: 28, borderTopRightRadius: 28, paddingHorizontal: 18, paddingBottom: 10, alignSelf: "center", maxWidth: "100%" },
+  settingsScroll: { flex: 1, minHeight: 0, width: "100%" },
   handle: { width: 39, height: 4, borderRadius: 3, backgroundColor: "#484852", alignSelf: "center", marginTop: 9, marginBottom: 14 },
   header: { flexDirection: "row", alignItems: "center", gap: 10, marginBottom: 8 },
   overline: { color: colors.textQuiet, fontSize: 8, letterSpacing: 1.4, fontWeight: "700", marginBottom: 3 },
@@ -639,6 +642,7 @@ const styles = StyleSheet.create({
   vaultHead: { flexDirection: "row", alignItems: "flex-start", gap: 10 },
   vaultIcon: { width: 32, height: 32, borderRadius: 10, alignItems: "center", justifyContent: "center", backgroundColor: "rgba(6,182,212,0.12)", borderWidth: 1, borderColor: "rgba(6,182,212,0.24)" },
   vaultStatusText: { color: colors.cyan, fontSize: 9, lineHeight: 13, marginTop: 6, fontWeight: "700" },
+  vaultWebNote: { color: colors.textQuiet, fontSize: 9, lineHeight: 14, marginTop: 6 },
   backupInputRow: { flexDirection: "row", flexWrap: "wrap", gap: 8, marginTop: 8 },
   backupInput: { flex: 1, minWidth: 140, height: 38, borderRadius: 11, backgroundColor: colors.surfaceElevated, borderWidth: 1, borderColor: colors.border, paddingHorizontal: 10, color: colors.text, fontSize: 10 },
   backupButton: { flexDirection: "row", alignItems: "center", justifyContent: "center", gap: 7, minHeight: 38, paddingHorizontal: 12, borderRadius: 11, backgroundColor: colors.violet, marginTop: 9, alignSelf: "flex-start" },

@@ -43,6 +43,7 @@ import {
 } from "../src/services/api";
 import { bindVaultFirebaseUid, readActiveVault } from "../src/services/local-vault";
 import { colors, radius, spacing } from "../src/theme/tokens";
+import { webShellStyle, webVerticalScrollStyle } from "../src/theme/web-scroll";
 
 type Tab = "Home" | "Reels" | "Create" | "Hub" | "Inbox";
 const tabs: Array<{ name: Tab; icon: "home-outline" | "play-circle-outline" | "add" | "compass-outline" | "chatbubbles-outline"; activeIcon: "home" | "play-circle" | "add" | "compass" | "chatbubbles" }> = [
@@ -286,7 +287,7 @@ export default function AppIndex() {
   };
 
   return (
-    <View style={[styles.shell, { paddingTop: Math.max(insets.top, Platform.OS === "web" ? Math.min(16, height * 0.025) : 0) }]}>
+    <View style={[styles.shell, webShellStyle, { paddingTop: Math.max(insets.top, Platform.OS === "web" ? Math.min(16, height * 0.025) : 0) }]}>
       <View pointerEvents="none" style={StyleSheet.absoluteFill}>
         <LinearGradient colors={["rgba(124,58,237,0.16)", "rgba(124,58,237,0.025)", "transparent"]} style={[styles.ambientViolet, isCompactViewport && { width, height: width, left: 0 }]} />
         <LinearGradient colors={["rgba(6,182,212,0.12)", "rgba(6,182,212,0.02)", "transparent"]} style={[styles.ambientCyan, isCompactViewport && { width, height: width, right: 0 }]} />
@@ -295,7 +296,7 @@ export default function AppIndex() {
         {isDesktop ? <SideNav tabs={visibleTabs} activeTab={tab} onSelect={selectTab} user={user} authenticated={authenticated} onSignIn={() => setPhase("auth")} onOpenSettings={() => setSettingsOpen(true)} /> : null}
         <View style={styles.mobileMain}>
           <View style={styles.screen}>
-            {tab === "Home" ? <HomeScreen user={user} authenticated={authenticated} posts={posts} refreshing={feedLoading} onRefresh={refreshFeed} onComment={setCommentPost} onNotice={notify} onCreate={() => setCreateVisible(true)} onInbox={() => setTab("Inbox")} onOpenSettings={() => setSettingsOpen(true)} onUserUpdate={setUser} /> : null}
+            {tab === "Home" ? <HomeScreen user={user} authenticated={authenticated} posts={posts} refreshing={feedLoading} onRefresh={refreshFeed} onComment={setCommentPost} onNotice={notify} onCreate={() => setCreateVisible(true)} onInbox={() => setTab("Inbox")} onOpenSettings={() => setSettingsOpen(true)} onSignIn={() => setPhase("auth")} onUserUpdate={setUser} /> : null}
             {tab === "Reels" ? <ReelsScreen onNotice={notify} authenticated={authenticated} user={user} onSignIn={() => setPhase("auth")} onCreateReel={() => { setCreateMode("Reel"); setCreateVisible(true); }} onReelsCountChange={setReelCount} onOpenSettings={() => setSettingsOpen(true)} onUserUpdate={setUser} /> : null}
             {tab === "Hub" ? <HubScreen onNotice={notify} /> : null}
             {tab === "Inbox" ? <InboxProfileScreen user={user} authenticated={authenticated} onNotice={notify} onSignOut={() => { void signOut(); }} onSignIn={() => setPhase("auth")} onOpenSettings={() => setSettingsOpen(true)} /> : null}
@@ -313,7 +314,7 @@ export default function AppIndex() {
           <GlassSurface intensity={40} style={styles.commentSheet}>
             <View style={styles.handle} />
             <View style={styles.commentHeading}><View><Text style={styles.commentTitle}>Join the conversation</Text><Text style={styles.commentSub}>A kind word goes a long way.</Text></View><Pressable accessibilityRole="button" accessibilityLabel="Close comments" onPress={() => setCommentPost(null)} style={styles.closeButton}><Ionicons name="close" size={18} color={colors.textMuted} /></Pressable></View>
-            <ScrollView style={styles.commentContext}><Text style={styles.commentPostCaption}>{commentPost?.caption ?? "Shared a moment with you."}</Text><Text style={styles.commentEmpty}>Be the first to leave a little love. ✨</Text></ScrollView>
+            <ScrollView style={[styles.commentContext, webVerticalScrollStyle]} showsVerticalScrollIndicator><Text style={styles.commentPostCaption}>{commentPost?.caption ?? "Shared a moment with you."}</Text><Text style={styles.commentEmpty}>Be the first to leave a little love. ✨</Text></ScrollView>
             <View style={styles.commentComposer}><TextInput value={commentDraft} onChangeText={setCommentDraft} placeholder="Write a reply…" placeholderTextColor={colors.textQuiet} style={styles.commentInput} maxLength={5000} multiline /><AppButton title="" accessibilityLabel="Send reply" onPress={() => void addComment()} disabled={!commentDraft.trim() || commentBusy} loading={commentBusy} icon={<Ionicons name="arrow-up" size={17} color="#FFFFFF" />} style={styles.commentSend} /></View>
           </GlassSurface>
         </KeyboardAvoidingView>
@@ -378,13 +379,13 @@ function Celebration() {
 }
 
 const styles = StyleSheet.create({
-  shell: { flex: 1, backgroundColor: colors.background },
-  appFrame: { flex: 1, flexDirection: "row", alignSelf: "center", width: "100%", maxWidth: 1440, backgroundColor: "transparent" },
+  shell: { flex: 1, minHeight: 0, backgroundColor: colors.background },
+  appFrame: { flex: 1, minHeight: 0, flexDirection: "row", alignSelf: "center", width: "100%", maxWidth: 1440, backgroundColor: "transparent", overflow: "hidden" },
   ambientViolet: { position: "absolute", top: "4%", left: -180, width: 440, height: 440, borderRadius: 220 },
   ambientCyan: { position: "absolute", right: 0, bottom: "8%", width: 420, height: 420, borderRadius: 210 },
-  mobileMain: { flex: 1, maxWidth: 820, alignSelf: "center", width: "100%", borderLeftWidth: Platform.OS === "web" ? 1 : 0, borderRightWidth: Platform.OS === "web" ? 1 : 0, borderColor: colors.border, backgroundColor: "transparent" },
-  screen: { flex: 1 },
-  bottomNav: { height: 68, marginHorizontal: 8, marginBottom: 5, borderRadius: 22, flexDirection: "row", alignItems: "center", paddingHorizontal: 5, paddingTop: 6 },
+  mobileMain: { flex: 1, minHeight: 0, minWidth: 0, flexDirection: "column", maxWidth: 820, width: "100%", marginHorizontal: "auto", borderLeftWidth: Platform.OS === "web" ? 1 : 0, borderRightWidth: Platform.OS === "web" ? 1 : 0, borderColor: colors.border, backgroundColor: "transparent", overflow: "hidden" },
+  screen: { flex: 1, minHeight: 0, overflow: "hidden" },
+  bottomNav: { flexShrink: 0, height: 68, marginHorizontal: 8, marginBottom: 5, borderRadius: 22, flexDirection: "row", alignItems: "center", paddingHorizontal: 5, paddingTop: 6 },
   navItem: { flex: 1, minWidth: 0, height: 48, alignItems: "center", justifyContent: "center", gap: 3 },
   navLabel: { color: colors.textQuiet, fontSize: 8, fontWeight: "600" },
   navLabelActive: { color: colors.text, fontWeight: "700" },
@@ -392,7 +393,7 @@ const styles = StyleSheet.create({
   createTabPressed: { transform: [{ scale: 0.94 }] },
   navIndicatorDot: { position: "absolute", top: -7, width: 18, height: 2, borderRadius: 2, backgroundColor: colors.violetLight, opacity: 0 },
   navIndicatorActive: { opacity: 1 },
-  sideNav: { width: 245, paddingHorizontal: 22, paddingVertical: 24, borderRightWidth: 1, borderColor: colors.border },
+  sideNav: { width: 245, minHeight: 0, paddingHorizontal: 22, paddingVertical: 24, borderRightWidth: 1, borderColor: colors.border, ...(webVerticalScrollStyle ?? {}) },
   sideNavItems: { gap: 7, marginTop: 42 },
   sideNavItem: { flexDirection: "row", alignItems: "center", gap: 14, minHeight: 48, borderRadius: 15, paddingHorizontal: 13 },
   sideNavItemActive: { backgroundColor: "rgba(124,58,237,0.13)", borderWidth: 1, borderColor: "rgba(167,139,250,0.14)" },

@@ -1,16 +1,19 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState, type ComponentRef } from "react";
 import {
   ActivityIndicator,
   Image,
   Linking,
   Platform,
   Pressable,
+  ScrollView,
   Share,
   StyleSheet,
   Text,
   TextInput,
   View,
-  useWindowDimensions
+  useWindowDimensions,
+  type NativeScrollEvent,
+  type NativeSyntheticEvent
 } from "react-native";
 import { Ionicons } from "@expo/vector-icons";
 import { LinearGradient } from "expo-linear-gradient";
@@ -58,6 +61,12 @@ import {
 } from "../services/api";
 import { usePreferences } from "../services/preferences";
 import { colors } from "../theme/tokens";
+import {
+  webSnapContainerStyle,
+  webSnapSlideStyle,
+  webStickyStyle,
+  webVerticalScrollStyle
+} from "../theme/web-scroll";
 
 const PRESET_TOPICS = ["Reels", "Video", "Dance", "Music", "Animation", "Cats", "Food", "Art", "Film"];
 const QUICK_REACTIONS = ["❤️", "😂", "🔥", "👏", "✨", "😍"];
@@ -125,8 +134,11 @@ export function ReelsScreen({
   const [guestBlocked, setGuestBlocked] = useState(false);
   const [ageGateVisible, setAgeGateVisible] = useState(false);
   const [reportingId, setReportingId] = useState<string | null>(null);
+  const [webStageHeight, setWebStageHeight] = useState(0);
 
   const heartScale = useSharedValue(0);
+  const reelScrollRef = useRef<ComponentRef<typeof ScrollView>>(null);
+  const webStageRef = useRef<ComponentRef<typeof View>>(null);
   const socketRef = useRef<Socket | null>(null);
   const activeReelIdRef = useRef<string | null>(null);
   const commentsPostIdRef = useRef<string | null>(null);
@@ -139,6 +151,41 @@ export function ReelsScreen({
   const { height } = useWindowDimensions();
   const reel = reels[index] ?? null;
   const ownReels = reels.filter((item) => item.author.isSelf).length;
+  const playerHeight = Math.min(height - 150, 840);
+  const stageHeight = Math.max(webStageHeight || playerHeight, 1);
+
+  const scrollReelsTo = useCallback((targetIndex: number, animated = true) => {
+    if (Platform.OS !== "web" || webStageHeight <= 0) return;
+    reelScrollRef.current?.scrollTo({ y: targetIndex * webStageHeight, animated });
+  }, [webStageHeight]);
+
+  const handleWebReelScroll = useCallback((event: NativeSyntheticEvent<NativeScrollEvent>) => {
+    if (Platform.OS !== "web" || webStageHeight <= 0 || reels.length === 0) return;
+    const offset = event.nativeEvent.contentOffset.y;
+    const nextIndex = Math.max(0, Math.min(reels.length - 1, Math.round(offset / webStageHeight)));
+    setIndex((current) => (current === nextIndex ? current : nextIndex));
+  }, [reels.length, webStageHeight]);
+
+  // Measure the actual web stage after Reels finish loading (View onLayout can
+  // be skipped on some web/Safari update paths, so observe the DOM node too).
+  const hasWebReels = Platform.OS === "web" && reels.length > 0;
+  useEffect(() => {
+    if (!hasWebReels) return;
+    const node = webStageRef.current as unknown as HTMLElement | null;
+    if (!node || typeof node.getBoundingClientRect !== "function") return;
+    const measure = () => {
+      const nextHeight = Math.max(320, Math.floor(node.getBoundingClientRect().height));
+      setWebStageHeight((current) => (current === nextHeight ? current : nextHeight));
+    };
+    measure();
+    const observer = typeof ResizeObserver !== "undefined" ? new ResizeObserver(measure) : null;
+    observer?.observe(node);
+    window.addEventListener("resize", measure);
+    return () => {
+      observer?.disconnect();
+      window.removeEventListener("resize", measure);
+    };
+  }, [hasWebReels]);
 
   const scheduleOverlay = useCallback((callback: () => void, delay: number) => {
     const timer = setTimeout(() => {
@@ -220,6 +267,7 @@ export function ReelsScreen({
         if (!active) return;
         setReels([...items, ...peerItems]);
         setServerTopics(fetchedTopics);
+        if (Platform.OS === "web") reelScrollRef.current?.scrollTo({ y: 0, animated: false });
         if (!authenticated) {
           const quota = guest ?? { limit: 20, watched: 0, remaining: 20, requiresSignIn: false };
           setGuestQuota(quota);
@@ -240,12 +288,21 @@ export function ReelsScreen({
   }, [authenticated, topic, refreshKey, onReelsCountChange, user?.id, user?.ageTier]);
 
   useEffect(() => {
-    if (!authenticated || !user) return;
+    // Preview mode has no account to persist verification, so explain the
+    // sign-in path while still allowing strict safe-only browsing.
+    if (!authenticated) {
+      setAgeGateVisible(true);
+      return;
+    }
+    if (!user) return;
     if (!user.ageTier || user.ageTier === "UNVERIFIED" || user.ageTier === "UNDER_13") setAgeGateVisible(true);
   }, [authenticated, user?.id, user?.ageTier]);
 
   useEffect(() => {
-    if (reels.length > 0 && index >= reels.length) setIndex(0);
+    if (reels.length > 0 && index >= reels.length) {
+      setIndex(0);
+      if (Platform.OS === "web") reelScrollRef.current?.scrollTo({ y: 0, animated: false });
+    }
   }, [index, reels.length]);
 
   useEffect(() => {
@@ -359,18 +416,17 @@ export function ReelsScreen({
     if (!autoScroll || !reel || paused || clearMode || liveVisible || commentsPost || chatOpen) return;
     if (!authenticated && guestQuota?.requiresSignIn) return;
     const timer = setInterval(() => {
-      setIndex((value) => {
-        const target = reels.length ? (value + 1) % reels.length : 0;
-        const nextReel = reels[target];
-        if (authenticated && nextReel && todayIds.length >= prefs.reelsDailyLimit && !todayIds.includes(nextReel.id)) {
-          setShowLimitGate(true);
-          return value;
-        }
-        return target;
-      });
+      const target = reels.length ? (index + 1) % reels.length : 0;
+      const nextReel = reels[target];
+      if (authenticated && nextReel && todayIds.length >= prefs.reelsDailyLimit && !todayIds.includes(nextReel.id)) {
+        setShowLimitGate(true);
+        return;
+      }
+      setIndex(target);
+      scrollReelsTo(target);
     }, 15_000);
     return () => clearInterval(timer);
-  }, [autoScroll, paused, clearMode, liveVisible, commentsPost, chatOpen, reels.length, reel?.id, authenticated, guestQuota?.requiresSignIn, todayIds, prefs.reelsDailyLimit]);
+  }, [autoScroll, paused, clearMode, liveVisible, commentsPost, chatOpen, reels, index, reel, authenticated, guestQuota?.requiresSignIn, todayIds, prefs.reelsDailyLimit, scrollReelsTo]);
 
   const popHeart = () => {
     heartScale.value = withSequence(
@@ -621,17 +677,41 @@ export function ReelsScreen({
 
   const next = useCallback(() => {
     if (!reels.length || guardGuestLimit()) return;
-    const target = reels[(index + 1) % reels.length];
+    const targetIndex = (index + 1) % reels.length;
+    const target = reels[targetIndex];
     if (guardDailyLimit(target)) return;
-    setIndex((value) => (value + 1) % reels.length);
-  }, [guardDailyLimit, guardGuestLimit, index, reels]);
+    setIndex(targetIndex);
+    scrollReelsTo(targetIndex);
+  }, [guardDailyLimit, guardGuestLimit, index, reels, scrollReelsTo]);
 
   const previous = useCallback(() => {
     if (!reels.length || guardGuestLimit()) return;
-    const target = reels[(index - 1 + reels.length) % reels.length];
+    const targetIndex = (index - 1 + reels.length) % reels.length;
+    const target = reels[targetIndex];
     if (guardDailyLimit(target)) return;
-    setIndex((value) => (value - 1 + reels.length) % reels.length);
-  }, [guardDailyLimit, guardGuestLimit, index, reels]);
+    setIndex(targetIndex);
+    scrollReelsTo(targetIndex);
+  }, [guardDailyLimit, guardGuestLimit, index, reels, scrollReelsTo]);
+
+  // Keyboard navigation for desktop web (Arrow keys + Page keys).
+  useEffect(() => {
+    if (Platform.OS !== "web") return;
+    const handleKeyDown = (event: KeyboardEvent) => {
+      const target = event.target as HTMLElement | null;
+      if (target && (target.tagName === "INPUT" || target.tagName === "TEXTAREA" || target.isContentEditable)) return;
+      if (chatOpen || commentsPost || liveVisible) return;
+      if (document.querySelector('[aria-modal="true"], [role="dialog"]')) return;
+      if (event.key === "ArrowDown" || event.key === "PageDown") {
+        event.preventDefault();
+        next();
+      } else if (event.key === "ArrowUp" || event.key === "PageUp") {
+        event.preventDefault();
+        previous();
+      }
+    };
+    window.addEventListener("keydown", handleKeyDown);
+    return () => window.removeEventListener("keydown", handleKeyDown);
+  }, [chatOpen, commentsPost, liveVisible, next, previous]);
 
   const swipe = Gesture.Pan()
     .activeOffsetY([-12, 12])
@@ -667,11 +747,11 @@ export function ReelsScreen({
     setShowTuner(false);
     setTopic(value);
     setIndex(0);
+    if (Platform.OS === "web") reelScrollRef.current?.scrollTo({ y: 0, animated: false });
   };
 
   const topicLabel = topic ?? "For you";
   const allTopics = [...new Set([...PRESET_TOPICS.map((item) => item.toLowerCase()), ...serverTopics])];
-  const playerHeight = Math.min(height - 150, 840);
 
   if (!authenticated && guestBlocked) {
     const freeLimit = guestQuota?.limit ?? 20;
@@ -688,9 +768,50 @@ export function ReelsScreen({
     );
   }
 
+  const wrapStage = (body: React.ReactNode) => {
+    if (Platform.OS === "web" && reels.length > 0) {
+      return (
+        <View
+          ref={webStageRef}
+          style={styles.webStage}
+          onLayout={(event) => {
+            const nextHeight = Math.max(320, Math.floor(event.nativeEvent.layout.height));
+            setWebStageHeight((current) => (current === nextHeight ? current : nextHeight));
+          }}
+        >
+          <ScrollView
+            ref={reelScrollRef}
+            style={[styles.reelScroll, webVerticalScrollStyle, webSnapContainerStyle]}
+            contentContainerStyle={[styles.reelScrollContent, { height: stageHeight * reels.length }]}
+            onScroll={handleWebReelScroll}
+            scrollEventThrottle={16}
+            showsVerticalScrollIndicator
+            bounces={false}
+            keyboardShouldPersistTaps="handled"
+          >
+            <View style={[styles.webStickyStage, webStickyStyle, { height: stageHeight }]}>
+              <View style={[styles.player, styles.webPlayer]}>{body}</View>
+            </View>
+            <View pointerEvents="none" style={StyleSheet.absoluteFill}>
+              {reels.map((item, itemIndex) => (
+                <View
+                  key={item.id}
+                  pointerEvents="none"
+                  style={[styles.webSnapSlide, webSnapSlideStyle, { top: itemIndex * stageHeight, height: stageHeight }]}
+                />
+              ))}
+            </View>
+          </ScrollView>
+        </View>
+      );
+    }
+    return <View style={[styles.player, { height: playerHeight }]}>{body}</View>;
+  };
+
   return (
     <View style={styles.root}>
-      <View style={[styles.player, { height: playerHeight }]}>
+      {wrapStage(
+        <>
         {reel ? (
           <GestureDetector gesture={composed}>
             <View style={StyleSheet.absoluteFill}>
@@ -758,15 +879,19 @@ export function ReelsScreen({
 
             {!authenticated ? (
               <View pointerEvents="box-none" style={styles.guestRibbonWrap}>
-                <View style={styles.guestRibbon}>
-                  <Ionicons name="eye-outline" size={12} color="#FFFFFF" />
-                  <Text style={styles.guestRibbonText}>
-                    {guestQuota ? `${guestQuota.watched}/${guestQuota.limit} free reels watched` : "Guest preview · 20 free reels"}
-                  </Text>
-                  <Pressable onPress={onSignIn} style={styles.guestSignIn} accessibilityLabel="Sign in to save reels and more">
+                <View style={styles.previewPill}>
+                  <Ionicons name="sparkles" size={12} color="#FFFFFF" />
+                  <Text style={styles.previewPillText}>Preview mode · Sign in to verify age &amp; unlock live PeerTube videos</Text>
+                  <Pressable onPress={onSignIn} style={styles.guestSignIn} accessibilityLabel="Sign in to verify age and unlock live PeerTube videos">
                     <Text style={styles.guestSignInText}>Sign in</Text>
                   </Pressable>
                 </View>
+                <Pressable onPress={() => setAgeGateVisible(true)} style={styles.guestCounterPill} accessibilityLabel="Preview age and safety information">
+                  <Ionicons name="eye-outline" size={11} color="#FFFFFF" />
+                  <Text style={styles.guestCounterText}>
+                    {guestQuota ? `${guestQuota.watched}/${guestQuota.limit} free reels watched · strict safe-only preview` : "Guest preview · 20 free reels · strict safe-only preview"}
+                  </Text>
+                </Pressable>
               </View>
             ) : null}
 
@@ -995,7 +1120,8 @@ export function ReelsScreen({
             </View>
           </View>
         ) : null}
-      </View>
+        </>
+      )}
 
       <GlassSurface intensity={22} style={styles.reelFooterControls}>
         <Pressable onPress={() => update({ reelsAutoScroll: !autoScroll })} style={styles.footerToggle}>
@@ -1045,6 +1171,8 @@ export function ReelsScreen({
       <AgeVerifierModal
         visible={ageGateVisible}
         currentTier={user?.ageTier}
+        authenticated={authenticated}
+        onSignIn={onSignIn}
         onClose={() => setAgeGateVisible(false)}
         onVerified={handleAgeVerified}
       />
@@ -1053,7 +1181,13 @@ export function ReelsScreen({
 }
 
 const styles = StyleSheet.create({
-  root: { width: "100%", alignSelf: "center", flex: 1, backgroundColor: colors.background, paddingHorizontal: 10, paddingTop: 6, paddingBottom: 8, maxWidth: 620 },
+  root: { width: "100%", alignSelf: "center", flex: 1, minHeight: 0, backgroundColor: colors.background, paddingHorizontal: 10, paddingTop: 6, paddingBottom: 8, maxWidth: 620, overflow: "hidden" },
+  webStage: { flex: 1, minHeight: 0, width: "100%" },
+  reelScroll: { flex: 1, minHeight: 0 },
+  reelScrollContent: { position: "relative", width: "100%" },
+  webStickyStage: { width: "100%" },
+  webPlayer: { height: "100%", flex: undefined, minHeight: 0 },
+  webSnapSlide: { position: "absolute", left: 0, right: 0, width: "100%" },
   player: { position: "relative", zIndex: 1, flex: 1, minHeight: 380, borderRadius: 28, overflow: "hidden", borderWidth: 1, borderColor: "rgba(255,255,255,0.12)", backgroundColor: "#120B20" },
   centerBox: { alignItems: "center", justifyContent: "center", paddingHorizontal: 30, gap: 10 },
   emptyTitle: { color: "#FFFFFF", fontSize: 18, fontWeight: "800", textAlign: "center", marginTop: 4 },
@@ -1067,9 +1201,13 @@ const styles = StyleSheet.create({
   gateTitle: { color: "#FFFFFF", fontSize: 24, fontWeight: "800", letterSpacing: -0.8, textAlign: "center" },
   gateCopy: { color: "rgba(255,255,255,0.75)", fontSize: 12, lineHeight: 19, textAlign: "center", marginBottom: 6 },
   guestRibbonWrap: { position: "absolute", top: 58, left: 14, right: 14, zIndex: 11, alignItems: "flex-start" },
+  previewPill: { flexDirection: "row", alignItems: "center", gap: 6, minHeight: 32, maxWidth: "100%", paddingLeft: 10, paddingRight: 4, paddingVertical: 4, borderRadius: 16, backgroundColor: "rgba(9,9,11,0.66)", borderWidth: 1, borderColor: "rgba(255,255,255,0.2)" },
+  previewPillText: { flexShrink: 1, color: "#FFFFFF", fontSize: 9, lineHeight: 13, fontWeight: "700" },
+  guestCounterPill: { flexDirection: "row", alignItems: "center", gap: 5, height: 24, marginTop: 6, paddingLeft: 9, paddingRight: 9, borderRadius: 99, backgroundColor: "rgba(9,9,11,0.56)", borderWidth: 1, borderColor: "rgba(255,255,255,0.16)" },
+  guestCounterText: { color: "#FFFFFF", fontSize: 8.5, fontWeight: "700" },
   guestRibbon: { flexDirection: "row", alignItems: "center", gap: 6, height: 28, paddingLeft: 10, paddingRight: 4, borderRadius: 99, backgroundColor: "rgba(9,9,11,0.56)", borderWidth: 1, borderColor: "rgba(255,255,255,0.16)" },
   guestRibbonText: { color: "#FFFFFF", fontSize: 9, fontWeight: "700" },
-  guestSignIn: { marginLeft: 2, paddingHorizontal: 9, paddingVertical: 4, borderRadius: 99, backgroundColor: colors.violet },
+  guestSignIn: { marginLeft: 2, paddingHorizontal: 9, paddingVertical: 5, borderRadius: 99, backgroundColor: colors.violet, flexShrink: 0 },
   guestSignInText: { color: "#FFFFFF", fontSize: 8.5, fontWeight: "800" },
   reelTopBar: { position: "absolute", top: 14, left: 14, right: 14, zIndex: 12, flexDirection: "row", justifyContent: "space-between", alignItems: "center" },
   topBarActions: { flexDirection: "row", alignItems: "center", gap: 7 },
@@ -1147,7 +1285,7 @@ const styles = StyleSheet.create({
   heartBurst: { position: "absolute", alignSelf: "center", top: "40%", zIndex: 11, shadowColor: "#EC4899", shadowRadius: 26, shadowOpacity: 0.65 },
   clearExit: { ...StyleSheet.absoluteFill, alignItems: "center", justifyContent: "center", gap: 10, zIndex: 30 },
   clearExitText: { color: "rgba(255,255,255,0.78)", fontSize: 10, fontWeight: "600" },
-  reelFooterControls: { zIndex: 0, minHeight: 42, marginHorizontal: 10, marginTop: 4, paddingHorizontal: 11, flexDirection: "row", alignItems: "center", justifyContent: "space-between", borderRadius: 16 },
+  reelFooterControls: { flexShrink: 0, zIndex: 0, minHeight: 42, marginHorizontal: 10, marginTop: 4, paddingHorizontal: 11, flexDirection: "row", alignItems: "center", justifyContent: "space-between", borderRadius: 16 },
   footerToggle: { flexDirection: "row", alignItems: "center", gap: 5 },
   footerToggleText: { color: colors.textMuted, fontSize: 9 },
   swipeHint: { color: colors.textQuiet, fontSize: 9, flexShrink: 1, marginHorizontal: 6 },

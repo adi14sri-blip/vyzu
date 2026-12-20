@@ -25,11 +25,15 @@ const MIN_BIRTH_YEAR = 1900;
 export function AgeVerifierModal({
   visible,
   currentTier,
+  authenticated = true,
+  onSignIn,
   onClose,
   onVerified
 }: {
   visible: boolean;
   currentTier?: AgeTier | null;
+  authenticated?: boolean;
+  onSignIn?: () => void;
   onClose: () => void;
   onVerified: (profile: UserProfile) => void;
 }) {
@@ -47,6 +51,7 @@ export function AgeVerifierModal({
   }, [visible, currentTier]);
 
   const currentYear = new Date().getFullYear();
+  const previewMode = !authenticated;
 
   const submit = async () => {
     if (busy) return;
@@ -91,9 +96,9 @@ export function AgeVerifierModal({
             <View style={styles.headerRow}>
               <View style={styles.iconWrap}>
                 <Ionicons
-                  name={restricted ? "shield-checkmark-outline" : "lock-closed-outline"}
+                  name={previewMode ? "lock-closed-outline" : restricted ? "shield-checkmark-outline" : "lock-closed-outline"}
                   size={22}
-                  color={restricted ? colors.amber : colors.cyan}
+                  color={restricted && !previewMode ? colors.amber : colors.cyan}
                 />
               </View>
               <Pressable onPress={onClose} style={styles.closeButton} accessibilityLabel="Close age verification">
@@ -101,7 +106,29 @@ export function AgeVerifierModal({
               </Pressable>
             </View>
 
-            {restricted ? (
+            {previewMode ? (
+              <>
+                <Text style={styles.title}>Verify your age to unlock PeerTube</Text>
+                <Text style={styles.copy}>
+                  You’re in Preview mode. Sign in to verify your age group, save it to your account and unlock live PeerTube videos.
+                  Or keep browsing Reels in strict safe-only mode — zero sexual or NSFW content.
+                </Text>
+                <Text style={styles.privacyNote}>
+                  Only your age group is used to filter content; we never ask for IDs or share this
+                </Text>
+                <AppButton
+                  title="Sign in to verify age"
+                  onPress={() => { onClose(); onSignIn?.(); }}
+                  style={styles.submitButton}
+                />
+                <AppButton
+                  title="Continue safe-only preview"
+                  variant="secondary"
+                  onPress={onClose}
+                  style={styles.submitButton}
+                />
+              </>
+            ) : restricted ? (
               <>
                 <Text style={styles.title}>PeerTube is off for under-13 accounts</Text>
                 <Text style={styles.copy}>
