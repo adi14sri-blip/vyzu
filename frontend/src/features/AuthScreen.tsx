@@ -406,7 +406,7 @@ const AuthCardPanel = memo(function AuthCardPanel({
                     </>
                   ) : null}
                 </Animated.View>
-                {otpStage === "off" && mode === "signin" ? <Pressable onPress={() => Alert.alert("Reset password", "Password recovery is not available until email delivery is configured.")} style={styles.forgotButton}><Text style={styles.forgotText}>Forgot password?</Text></Pressable> : null}
+                {otpStage === "off" && mode === "signin" ? <Pressable onPress={() => Alert.alert("Sign in without your password", "Tap “Continue with email code” below. We’ll email a 6-digit code and a magic link that sign you in to your existing Vyzu account.")} style={styles.forgotButton}><Text style={styles.forgotText}>Forgot password?</Text></Pressable> : null}
                 <View style={styles.messageSlot}>
                   {error ? (
                     <View accessibilityRole="alert" style={styles.errorBox}><Ionicons name="alert-circle-outline" size={17} color={colors.rose} /><Text style={styles.errorText}>{error}</Text></View>
