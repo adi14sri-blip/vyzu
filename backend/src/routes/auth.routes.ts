@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { AuthProvider } from "@prisma/client";
+import { AuthProvider, Prisma } from "@prisma/client";
 import { Router } from "express";
 import { z } from "zod";
 import { authenticate, createSession, getAuthenticatedUser, hashPassword, refreshSession, revokeRefreshToken, verifyPassword } from "../auth";
@@ -12,9 +12,9 @@ import { redis } from "../redis";
 import { resolveSupabaseUser, verifySupabaseAccessToken } from "../supabase-auth.service";
 
 export const authRouter = Router();
-authRouter.use(redisRateLimit({ windowMs: 60_000, limit: 30, namespace: "auth" }));
+authRouter.use(redisRateLimit({ windowMs: 60_000, limit: 60, namespace: "auth" }));
 // Tighter budget for credential attempts: 20 tries per IP every 10 minutes.
-const credentialLimiter = redisRateLimit({ windowMs: 10 * 60_000, limit: 20, namespace: "auth-credentials" });
+const credentialLimiter = redisRateLimit({ windowMs: 10 * 60_000, limit: 30, namespace: "auth-credentials" });
 
 const signupSchema = z.object({
   username: z.string().trim().min(3).max(30).regex(/^[a-zA-Z0-9._]+$/),
@@ -169,27 +169,54 @@ authRouter.post("/supabase/session", credentialLimiter, async (request, response
   response.json({ user: identity, ...await createSession(identity) });
 });
 
+const signupEmailConflict = "An account with this email already exists. Sign in or use an email code instead.";
+const signupUsernameConflict = "That username is already taken. Try another.";
+
+async function findSignupConflict(username: string, email: string) {
+  const [usernameOwner, emailOwner] = await Promise.all([
+    prisma.user.findUnique({ where: { username }, select: { id: true } }),
+    prisma.user.findUnique({ where: { email }, select: { id: true, deletedAt: true } })
+  ]);
+  if (emailOwner) {
+    return emailOwner.deletedAt ? "This email belongs to a deactivated Vyzu account." : signupEmailConflict;
+  }
+  if (usernameOwner) return signupUsernameConflict;
+  return null;
+}
+
 authRouter.post("/signup", credentialLimiter, async (request, response) => {
   const input = signupSchema.parse(request.body);
-  const user = await prisma.$transaction(async (transaction) => {
-    const account = await transaction.user.create({
-      data: {
-        username: input.username.toLowerCase(),
-        displayName: input.displayName,
-        email: input.email,
-        identities: {
-          create: {
-            provider: AuthProvider.EMAIL,
-            providerSubject: input.email,
-            passwordHash: await hashPassword(input.password)
+  const username = input.username.toLowerCase();
+  const conflict = await findSignupConflict(username, input.email);
+  if (conflict) throw new HttpError(409, conflict);
+  let user: { id: string; username: string; displayName: string; ageTier: string; ageVerifiedAt: Date | null };
+  try {
+    user = await prisma.$transaction(async (transaction) => {
+      const account = await transaction.user.create({
+        data: {
+          username,
+          displayName: input.displayName,
+          email: input.email,
+          identities: {
+            create: {
+              provider: AuthProvider.EMAIL,
+              providerSubject: input.email,
+              passwordHash: await hashPassword(input.password)
+            }
           }
-        }
-      },
-      select: { id: true, username: true, displayName: true, ageTier: true, ageVerifiedAt: true }
+        },
+        select: { id: true, username: true, displayName: true, ageTier: true, ageVerifiedAt: true }
+      });
+      await transaction.userSettings.create({ data: { userId: account.id } });
+      return account;
     });
-    await transaction.userSettings.create({ data: { userId: account.id } });
-    return account;
-  });
+  } catch (error) {
+    if (error instanceof Prisma.PrismaClientKnownRequestError && error.code === "P2002") {
+      const raced = await findSignupConflict(username, input.email);
+      throw new HttpError(409, raced ?? "That username or email is already in use. Try signing in instead.");
+    }
+    throw error;
+  }
   const identity = await prepareUserIdentity(user.id);
   if (!identity) throw new HttpError(500, "Could not finish creating your account");
   response.status(201).json({ user: identity, ...await createSession(identity) });

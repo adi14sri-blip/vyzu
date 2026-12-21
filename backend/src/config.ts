@@ -26,6 +26,9 @@ const envSchema = z.object({
   JWT_ACCESS_TTL: z.string().regex(/^\d+[smhd]$/).default("15m"),
   REFRESH_TOKEN_TTL_DAYS: z.coerce.number().int().positive().max(365).default(30),
   WEB_ORIGIN: z.string().url().default("http://localhost:8081"),
+  // Trust the hosting reverse proxy's X-Forwarded-For so per-IP rate limits do
+  // not collapse every user behind Render's proxy into one shared bucket.
+  TRUST_PROXY: z.enum(["true", "false"]).default("true"),
   // Extra comma-separated origins allowed by CORS (e.g. the Render Static Site).
   ALLOWED_ORIGINS: optionalEnvString,
   // Curated PeerTube instances (comma-separated HTTPS origins). Safe public defaults apply when unset.

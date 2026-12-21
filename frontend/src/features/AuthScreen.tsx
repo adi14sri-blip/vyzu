@@ -11,7 +11,6 @@ import {
   useWindowDimensions
 } from "react-native";
 import { Ionicons } from "@expo/vector-icons";
-import { FirebaseError } from "firebase/app";
 import { LinearGradient } from "expo-linear-gradient";
 import * as Haptics from "expo-haptics";
 import Animated, {
@@ -27,22 +26,20 @@ import Animated, {
 } from "react-native-reanimated";
 import { AppButton, BrandHeader, Field, GlassCard, Logo } from "../components/Primitives";
 import { MotionSystem } from "../motion/MotionSystem";
-import { fetchMe, signIn, signInWithSupabaseSession, signOut as signOutApi, signUp, storeTokens } from "../services/api";
+import { fetchMe, signIn, signInWithSupabaseSession, signUp, storeTokens } from "../services/api";
+import {
+  getPasswordAuthErrorMessage,
+  normalizeAuthEmail,
+  normalizeAuthUsername,
+  validateSigninInput,
+  validateSignupInput
+} from "../services/auth-flow";
 import {
   getSupabaseAuthMessage,
   readSupabaseCallback,
   sendSupabaseEmailOtp,
   verifySupabaseEmailOtp
 } from "../services/supabase-auth";
-import {
-  createFirebaseAccount,
-  firebaseAuth,
-  getFirebaseAuthError,
-  reload as reloadFirebaseUser,
-  removeFirebaseAccount,
-  sendEmailVerification,
-  signInFirebaseAccount
-} from "../services/firebase-auth";
 import { colors, radius, spacing } from "../theme/tokens";
 import { webShellStyle, webVerticalScrollStyle } from "../theme/web-scroll";
 
@@ -191,7 +188,6 @@ const AuthCardPanel = memo(function AuthCardPanel({
   const [showPassword, setShowPassword] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
-  const [verificationPending, setVerificationPending] = useState(false);
   const [otpStage, setOtpStage] = useState<"off" | "email" | "code">("off");
   const [otpCode, setOtpCode] = useState("");
   const [otpBusy, setOtpBusy] = useState(false);
@@ -211,7 +207,6 @@ const AuthCardPanel = memo(function AuthCardPanel({
 
   useEffect(() => {
     setError("");
-    setVerificationPending(false);
     setOtpStage("off");
     setOtpCode("");
     setOtpNotice("");
@@ -315,100 +310,29 @@ const AuthCardPanel = memo(function AuthCardPanel({
 
   const submit = async () => {
     setError("");
+    const emailError = mode === "signup"
+      ? validateSignupInput({ username, displayName, email, password })
+      : validateSigninInput({ email, password });
+    if (emailError) {
+      setError(emailError);
+      return;
+    }
+    const cleanEmail = normalizeAuthEmail(email);
+    const cleanUsername = normalizeAuthUsername(username);
+    const cleanDisplayName = displayName.trim();
     setBusy(true);
     try {
-      if (mode === "signup") {
-        const firebaseUser = await createFirebaseAccount(email, password, displayName);
-        let apiSession: Awaited<ReturnType<typeof signUp>>;
-        try {
-          apiSession = await signUp({ username, displayName, email, password });
-        } catch (reason) {
-          await removeFirebaseAccount(firebaseUser);
-          throw reason;
-        }
-        await storeTokens(apiSession);
-        await signOutApi();
-        await sendEmailVerification(firebaseUser);
-        setVerificationPending(true);
-        setError("We sent a verification link to your email. Verify it, then return here.");
-        return;
-      }
-
-      let firebaseUser;
-      try {
-        firebaseUser = await signInFirebaseAccount(email, password);
-      } catch (firebaseError) {
-        if (!(firebaseError instanceof FirebaseError) || firebaseError.code !== "auth/user-not-found") {
-          throw firebaseError;
-        }
-        const existingApiSession = await signIn(email, password);
-        await storeTokens(existingApiSession);
-        try {
-          firebaseUser = await createFirebaseAccount(email, password, existingApiSession.user.displayName);
-        } finally {
-          await signOutApi();
-        }
-        await sendEmailVerification(firebaseUser);
-        setVerificationPending(true);
-        setError("Your account is linked. Verify the email we sent before signing in.");
-        return;
-      }
-      if (!firebaseUser.emailVerified) {
-        setVerificationPending(true);
-        setError("Verify your email before signing in. You can resend the verification link below.");
-        return;
-      }
-      const result = await signIn(email, password);
+      // Password auth is owned by the Vyzu backend. Calling it directly keeps
+      // backend-only accounts, email-code accounts and legacy Firebase-linked
+      // accounts from getting stuck behind a second password/verification store.
+      const result = mode === "signup"
+        ? await signUp({ username: cleanUsername, displayName: cleanDisplayName, email: cleanEmail, password })
+        : await signIn(cleanEmail, password);
       if (Platform.OS !== "web") await Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
       await onAuthenticated(result);
     } catch (reason) {
-      const message = getFirebaseAuthError(reason);
-      setError(message);
+      setError(getPasswordAuthErrorMessage(reason, mode));
       if (Platform.OS !== "web") await Haptics.notificationAsync(Haptics.NotificationFeedbackType.Error);
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  const verifyEmail = async () => {
-    const firebaseUser = firebaseAuth.currentUser;
-    if (!firebaseUser) {
-      setError("Sign in again to check your email verification.");
-      setVerificationPending(false);
-      return;
-    }
-    setBusy(true);
-    setError("");
-    try {
-      await reloadFirebaseUser(firebaseUser);
-      if (!firebaseUser.emailVerified) {
-        setError("Your email is not verified yet. Check your inbox and spam folder.");
-        return;
-      }
-      const result = await signIn(email, password);
-      setVerificationPending(false);
-      if (Platform.OS !== "web") await Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
-      await onAuthenticated(result);
-    } catch (reason) {
-      setError(reason instanceof Error ? reason.message : "Could not verify your email.");
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  const resendVerification = async () => {
-    const firebaseUser = firebaseAuth.currentUser;
-    if (!firebaseUser) {
-      setError("Sign in again to request another verification link.");
-      setVerificationPending(false);
-      return;
-    }
-    setBusy(true);
-    try {
-      await sendEmailVerification(firebaseUser);
-      setError("A new verification link has been sent.");
-    } catch (reason) {
-      setError(getFirebaseAuthError(reason));
     } finally {
       setBusy(false);
     }
@@ -494,14 +418,7 @@ const AuthCardPanel = memo(function AuthCardPanel({
                 </View>
                 {otpStage === "off" ? (
                   <>
-                    {verificationPending ? (
-                      <View style={styles.verificationActions}>
-                        <AppButton title="I've verified my email" onPress={() => void verifyEmail()} loading={busy} icon={<Ionicons name="checkmark-circle-outline" size={17} color="#FFFFFF" />} />
-                        <AppButton title="Resend verification email" variant="outline" onPress={() => void resendVerification()} disabled={busy} />
-                      </View>
-                    ) : (
-                      <AppButton title={mode === "signin" ? "Sign in" : "Create account"} onPress={submit} loading={busy} disabled={!email || !password || (mode === "signup" && (!username || !displayName))} icon={<Ionicons name="arrow-forward" size={17} color="#FFFFFF" />} />
-                    )}
+                    <AppButton title={mode === "signin" ? "Sign in" : "Create account"} onPress={submit} loading={busy} disabled={!email || !password || (mode === "signup" && (!username || !displayName))} icon={<Ionicons name="arrow-forward" size={17} color="#FFFFFF" />} />
                     <AuthAlternativeSignins isTiny={isTiny} onStartOtp={startOtp} />
                   </>
                 ) : otpStage === "email" ? (
@@ -513,7 +430,7 @@ const AuthCardPanel = memo(function AuthCardPanel({
                       disabled={!email.trim()}
                       icon={<Ionicons name="paper-plane-outline" size={17} color="#FFFFFF" />}
                     />
-                    <Text style={styles.otpHint}>On Create Account, this email becomes your new Vyzu account. On Sign in, we’ll link it to your existing account.</Text>
+                    <Text style={styles.otpHint}>We’ll email a 6-digit code and a magic link. Existing emails sign in to their Vyzu account; new emails create one automatically.</Text>
                     <Pressable onPress={exitOtp} style={styles.otpBackButton}>
                       <Ionicons name="arrow-back" size={14} color={colors.textMuted} />
                       <Text style={styles.otpBackText}>Use password instead</Text>

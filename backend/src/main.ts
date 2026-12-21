@@ -29,6 +29,10 @@ async function main() {
 
   const app = express();
   app.disable("x-powered-by");
+  // Render (and most Node hosts) terminate TLS at a reverse proxy. Without
+  // this, req.ip is the proxy address and rate limits become global across all
+  // users, making sign-in/sign-up/OTP fail with 429 under normal traffic.
+  app.set("trust proxy", config.TRUST_PROXY === "true" ? 1 : false);
   app.set("json replacer", (_key: string, value: unknown) => typeof value === "bigint" ? value.toString() : value);
   app.use(helmet());
   app.use(cors({ origin: corsOrigin, credentials: true }));

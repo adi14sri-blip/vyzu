@@ -29,7 +29,6 @@ import { InboxProfileScreen } from "../src/features/InboxProfileScreen";
 import { SettingsScreen } from "../src/features/SettingsScreen";
 import { ComingNextScreen, MORE_SECTIONS, type MoreSectionDefinition, type MoreSectionName } from "../src/features/ComingNextScreen";
 import { usePreferences } from "../src/services/preferences";
-import { firebaseAuth, reload as reloadFirebaseUser, signOut as signOutFirebaseUser } from "../src/services/firebase-auth";
 import {
   ApiError,
   clearTokens,
@@ -37,16 +36,19 @@ import {
   fetchFeed,
   fetchMe,
   fetchReelComments,
+  getSessionUserId,
   isOfflineError,
+  rememberSessionUserId,
   restoreTokens,
   storeTokens,
   syncIdentity,
+  subscribeAuthExpired,
   subscribeSlowRequests,
   type FeedPost,
   type ReelComment,
   type UserProfile
 } from "../src/services/api";
-import { bindVaultFirebaseUid, readActiveVault, type StoredIdentity } from "../src/services/local-vault";
+import { readActiveVault, type StoredIdentity } from "../src/services/local-vault";
 import { colors, radius, spacing } from "../src/theme/tokens";
 import { webShellStyle, webVerticalScrollStyle } from "../src/theme/web-scroll";
 
@@ -128,13 +130,33 @@ export default function AppIndex() {
     if ((tab === "Reels" && prefs.hiddenTabs.reels) || (tab === "Hub" && prefs.hiddenTabs.hub)) setTab("Home");
   }, [prefs.hiddenTabs.hub, prefs.hiddenTabs.reels, tab]);
 
+  useEffect(() => subscribeAuthExpired(() => {
+    setAuthenticated(false);
+    setUser(null);
+    setOffline(false);
+    setPosts([]);
+    setMoreDrawerOpen(false);
+    setPhase("auth");
+    setNotice("Your session expired. Please sign in again.");
+  }), []);
+
   useEffect(() => {
     let active = true;
-    const timer = setTimeout(() => {
-      if (active) setPhase("auth");
-    }, 1900);
+    let splashTimer: ReturnType<typeof setTimeout> | null = null;
+    const startedAt = Date.now();
+    const showAuthAfterSplash = () => {
+      if (!active || splashTimer) return;
+      const remaining = Math.max(0, 1900 - (Date.now() - startedAt));
+      splashTimer = setTimeout(() => {
+        if (active) setPhase("auth");
+      }, remaining);
+    };
     const finishWithSession = (currentUser: UserProfile, nextOffline: boolean) => {
-      clearTimeout(timer);
+      if (!active) return;
+      if (splashTimer) {
+        clearTimeout(splashTimer);
+        splashTimer = null;
+      }
       setUser(currentUser);
       setAuthenticated(true);
       setOffline(nextOffline);
@@ -142,32 +164,28 @@ export default function AppIndex() {
       setPhase("app");
     };
     void (async () => {
-      let firebaseUid: string | null = null;
-      let firebaseVerified = false;
       try {
-        await restoreTokens();
-        await firebaseAuth.authStateReady();
-        const firebaseUser = firebaseAuth.currentUser;
-        if (!firebaseUser) {
-          await clearTokens();
+        // Restore the Vyzu API session for every sign-in method (password,
+        // email OTP, magic link). Firebase users are not required here: the
+        // backend session is the source of truth.
+        const hasTokens = await restoreTokens();
+        if (!active) return;
+        if (!hasTokens) {
+          showAuthAfterSplash();
           return;
         }
-        await reloadFirebaseUser(firebaseUser);
-        if (!firebaseUser.emailVerified) {
-          await clearTokens();
-          await signOutFirebaseUser(firebaseAuth);
-          return;
-        }
-        firebaseUid = firebaseUser.uid;
-        firebaseVerified = true;
-
-        // Show the encrypted local vault immediately while a sleeping free-tier
-        // server wakes; online identity still comes from the server-validated API.
+        const ownsCachedVault = (cachedOwnerId: string | null | undefined) => {
+          const currentUserId = getSessionUserId();
+          return Boolean(cachedOwnerId && (!currentUserId || cachedOwnerId === currentUserId));
+        };
+        // Show the encrypted local vault while a sleeping free-tier server
+        // wakes; online identity still comes from the server-validated API.
         const cached = await readActiveVault().catch(() => null);
-        const cachedProfile = cached?.profile ? withVaultIdentity(cached.profile, cached.identity) : null;
-        const canUseCache = Boolean(cachedProfile && cached?.firebaseUid && cached.firebaseUid === firebaseUid);
+        const cachedProfile = cached?.profile && ownsCachedVault(cached.ownerId)
+          ? withVaultIdentity(cached.profile, cached.identity)
+          : null;
         const mePromise = fetchMe();
-        if (canUseCache && cachedProfile) {
+        if (cachedProfile) {
           const outcome = await Promise.race([
             mePromise.then((value) => ({ kind: "online" as const, value })),
             new Promise<{ kind: "cache" }>((resolve) => setTimeout(() => resolve({ kind: "cache" }), 2500))
@@ -175,7 +193,7 @@ export default function AppIndex() {
           if (!active) return;
           if (outcome.kind === "online") {
             finishWithSession(outcome.value.user, false);
-            await bindVaultFirebaseUid(firebaseUid).catch(() => undefined);
+            await rememberSessionUserId(outcome.value.user.id);
             return;
           }
           if (outcome.kind === "error") {
@@ -183,7 +201,9 @@ export default function AppIndex() {
               finishWithSession(cachedProfile, true);
               return;
             }
-            throw outcome.error;
+            await clearTokens();
+            showAuthAfterSplash();
+            return;
           }
           finishWithSession(cachedProfile, true);
           void mePromise
@@ -191,36 +211,39 @@ export default function AppIndex() {
               if (!active) return;
               setUser(freshUser);
               setOffline(false);
-              await bindVaultFirebaseUid(firebaseUid).catch(() => undefined);
+              await rememberSessionUserId(freshUser.id);
             })
             .catch(async (error: unknown) => {
+              if (!active) return;
               if (error instanceof ApiError && (error.status === 401 || error.status === 403)) {
                 await clearTokens();
+                setAuthenticated(false);
+                setUser(null);
+                setOffline(false);
+                setPosts([]);
+                setPhase("auth");
               }
             });
           return;
         }
-
-        const { user: currentUser } = await mePromise;
-        if (!active) return;
-        finishWithSession(currentUser, false);
-        await bindVaultFirebaseUid(firebaseUid).catch(() => undefined);
-      } catch (error) {
-        if (!active) return;
-        if (firebaseVerified && isOfflineError(error)) {
-          const cached = await readActiveVault().catch(() => null);
-          const cachedProfile = cached?.profile ? withVaultIdentity(cached.profile, cached.identity) : null;
-          if (cachedProfile && cached?.firebaseUid && cached.firebaseUid === firebaseUid) {
-            finishWithSession(cachedProfile, true);
-            return;
-          }
+        try {
+          const { user: currentUser } = await mePromise;
+          finishWithSession(currentUser, false);
+          await rememberSessionUserId(currentUser.id);
+        } catch {
+          if (!active) return;
+          await clearTokens();
+          showAuthAfterSplash();
         }
+      } catch {
+        if (!active) return;
         await clearTokens();
+        showAuthAfterSplash();
       }
     })();
     return () => {
       active = false;
-      clearTimeout(timer);
+      if (splashTimer) clearTimeout(splashTimer);
     };
   }, []);
 
@@ -270,7 +293,6 @@ export default function AppIndex() {
 
   const handleAuthenticated = async (result: { user: UserProfile; accessToken: string; refreshToken: string }) => {
     await storeTokens(result);
-    await bindVaultFirebaseUid(firebaseAuth.currentUser?.uid ?? null).catch(() => undefined);
     setUser(result.user);
     setAuthenticated(true);
     setOffline(false);
@@ -283,7 +305,6 @@ export default function AppIndex() {
   };
 
   const signOut = async () => {
-    await signOutFirebaseUser(firebaseAuth);
     await clearTokens();
     setAuthenticated(false);
     setUser(null);

@@ -22,12 +22,39 @@ const MEDIA_UPLOAD_TIMEOUT_MS = 120_000;
 const REQUEST_TIMEOUT_MESSAGE = "Vyzu took too long to respond. Check your connection and try again.";
 const ACCESS_TOKEN_KEY = "vyzu.access-token";
 const REFRESH_TOKEN_KEY = "vyzu.refresh-token";
+const SESSION_USER_ID_KEY = "vyzu.session-user-id";
 const GUEST_REEL_ID_KEY = "vyzu.guest-reel-id";
 let accessToken: string | null = null;
 let refreshToken: string | null = null;
+let sessionUserId: string | null = null;
+let sessionEpoch = 0;
+let refreshInFlight: Promise<void> | null = null;
 let guestReelId: string | null = null;
 let slowRequestCount = 0;
 const slowRequestListeners = new Set<(slow: boolean) => void>();
+const authExpiredListeners = new Set<() => void>();
+
+/**
+ * Fires when a stored session can no longer be refreshed (expired/revoked),
+ * so the app shell can return to the sign-in screen instead of showing stale
+ * offline data forever.
+ */
+export function subscribeAuthExpired(listener: () => void) {
+  authExpiredListeners.add(listener);
+  return () => {
+    authExpiredListeners.delete(listener);
+  };
+}
+
+function emitAuthExpired() {
+  for (const listener of [...authExpiredListeners]) {
+    try {
+      listener();
+    } catch {
+      // Listener failures must never affect the failing request.
+    }
+  }
+}
 
 /**
  * Notifies subscribers whenever at least one API request has been pending for
@@ -599,34 +626,113 @@ async function fetchWithTimeout(
   }
 }
 
-export async function restoreTokens() {
-  if (Platform.OS === "web") return;
-  [accessToken, refreshToken] = await Promise.all([
-    SecureStore.getItemAsync(ACCESS_TOKEN_KEY),
-    SecureStore.getItemAsync(REFRESH_TOKEN_KEY)
+async function readStoredValue(key: string): Promise<string | null> {
+  try {
+    return Platform.OS === "web" ? await AsyncStorage.getItem(key) : await SecureStore.getItemAsync(key);
+  } catch {
+    return null;
+  }
+}
+
+async function writeStoredValue(key: string, value: string): Promise<void> {
+  try {
+    if (Platform.OS === "web") await AsyncStorage.setItem(key, value);
+    else await SecureStore.setItemAsync(key, value);
+  } catch {
+    // Keep the in-memory session usable even if device storage is unavailable.
+  }
+}
+
+async function removeStoredValue(key: string): Promise<void> {
+  try {
+    if (Platform.OS === "web") await AsyncStorage.removeItem(key);
+    else await SecureStore.deleteItemAsync(key);
+  } catch {
+    // Clearing the in-memory session still signs the user out for this launch.
+  }
+}
+
+/**
+ * Rehydrates the saved Vyzu session. Web keeps tokens in browser storage so a
+ * refresh/restart keeps the user signed in; native uses SecureStore. Returns
+ * true when any token was restored.
+ */
+export async function restoreTokens(): Promise<boolean> {
+  [accessToken, refreshToken, sessionUserId] = await Promise.all([
+    readStoredValue(ACCESS_TOKEN_KEY),
+    readStoredValue(REFRESH_TOKEN_KEY),
+    readStoredValue(SESSION_USER_ID_KEY)
+  ]);
+  return Boolean(accessToken || refreshToken);
+}
+
+export async function storeTokens(auth: Pick<AuthResult, "accessToken" | "refreshToken"> & { user?: Pick<UserProfile, "id"> }) {
+  sessionEpoch += 1;
+  accessToken = auth.accessToken;
+  refreshToken = auth.refreshToken;
+  if (auth.user?.id) sessionUserId = auth.user.id;
+  await Promise.all([
+    writeStoredValue(ACCESS_TOKEN_KEY, auth.accessToken),
+    writeStoredValue(REFRESH_TOKEN_KEY, auth.refreshToken),
+    ...(auth.user?.id ? [writeStoredValue(SESSION_USER_ID_KEY, auth.user.id)] : [])
   ]);
 }
 
-export async function storeTokens(auth: Pick<AuthResult, "accessToken" | "refreshToken">) {
-  accessToken = auth.accessToken;
-  refreshToken = auth.refreshToken;
-  if (Platform.OS !== "web") {
-    await Promise.all([
-      SecureStore.setItemAsync(ACCESS_TOKEN_KEY, auth.accessToken),
-      SecureStore.setItemAsync(REFRESH_TOKEN_KEY, auth.refreshToken)
-    ]);
-  }
+/** Remembers which account owns the current session for offline-vault checks. */
+export async function rememberSessionUserId(userId: string) {
+  sessionUserId = userId;
+  await writeStoredValue(SESSION_USER_ID_KEY, userId);
+}
+
+export function getSessionUserId(): string | null {
+  return sessionUserId;
 }
 
 export async function clearTokens() {
+  sessionEpoch += 1;
   accessToken = null;
   refreshToken = null;
-  if (Platform.OS !== "web") {
-    await Promise.all([
-      SecureStore.deleteItemAsync(ACCESS_TOKEN_KEY),
-      SecureStore.deleteItemAsync(REFRESH_TOKEN_KEY)
-    ]);
+  sessionUserId = null;
+  refreshInFlight = null;
+  await Promise.all([
+    removeStoredValue(ACCESS_TOKEN_KEY),
+    removeStoredValue(REFRESH_TOKEN_KEY),
+    removeStoredValue(SESSION_USER_ID_KEY)
+  ]);
+}
+
+/**
+ * Rotates the refresh token once even when several requests receive a 401 at
+ * the same time. Refresh tokens are single-use on the server, so sharing the
+ * in-flight promise prevents parallel requests from revoking each other.
+ */
+async function refreshSessionOnce(): Promise<void> {
+  if (!refreshInFlight) {
+    refreshInFlight = (async () => {
+      const currentRefreshToken = refreshToken;
+      const epochAtStart = sessionEpoch;
+      if (!currentRefreshToken) throw new ApiError("Your session has expired. Sign in again.", 401, null, null);
+      try {
+        const refreshed = await request<{ accessToken: string; refreshToken: string }>(
+          "/auth/refresh",
+          { method: "POST", body: JSON.stringify({ refreshToken: currentRefreshToken }) },
+          false
+        );
+        // A sign-out or newer sign-in happened while we were refreshing.
+        if (epochAtStart !== sessionEpoch) return;
+        await storeTokens(refreshed);
+      } catch (error) {
+        if (epochAtStart === sessionEpoch && error instanceof ApiError && (error.status === 401 || error.status === 403)) {
+          await clearTokens();
+          emitAuthExpired();
+        }
+        throw error;
+      }
+    })().finally(() => {
+      refreshInFlight = null;
+    });
   }
+  await refreshInFlight;
 }
 
 async function request<T>(path: string, init: RequestInit = {}, allowRefresh = true): Promise<T> {
@@ -641,12 +747,7 @@ async function request<T>(path: string, init: RequestInit = {}, allowRefresh = t
     throw new Error(`Can’t reach the Vyzu API at ${API_URL}. Start the API and check EXPO_PUBLIC_API_URL.`);
   }
   if (response.status === 401 && allowRefresh && refreshToken && path !== "/auth/refresh") {
-    const refreshed = await request<{ accessToken: string; refreshToken: string }>(
-      "/auth/refresh",
-      { method: "POST", body: JSON.stringify({ refreshToken }) },
-      false
-    );
-    await storeTokens(refreshed);
+    await refreshSessionOnce();
     return request<T>(path, init, false);
   }
   if (!response.ok) {
