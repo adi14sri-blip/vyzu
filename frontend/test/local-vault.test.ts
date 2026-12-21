@@ -322,3 +322,45 @@ test("external bookmarks mirror into the encrypted vault with https-only sanitiz
 
 // Keep TypeScript aware that snapshot shape remains serializable for future tests.
 void (null as unknown as VaultSnapshot);
+
+test("PN sign-in mirrors only safe identity metadata and never the verification code", async () => {
+  const adapter = createMemoryVaultAdapter();
+  configureVaultStorage(adapter);
+  const code = "482913";
+  // This is the shape returned by verifyPnOtp -> mirrorProfile, with hostile extras.
+  await mirrorProfile({
+    id: "user_pn",
+    username: "pn_user",
+    displayName: "PN User",
+    email: "pn@example.com",
+    permanentNumber: 23,
+    searchNumber: null,
+    numberStatus: "PERMANENT_PN",
+    ageTier: "ADULT_18_PLUS",
+    ageVerifiedAt: "2026-12-20T11:00:00.000Z",
+    token: code,
+    otpCode: code,
+    otp: code,
+    verificationCode: code
+  } as unknown as UserProfile);
+
+  const snapshot = await readActiveVault();
+  assert.ok(snapshot?.identity);
+  assert.equal(snapshot.identity.permanentNumber, 23);
+  assert.equal(snapshot.identity.numberStatus, "PERMANENT_PN");
+  assert.equal(snapshot.identity.email, "pn@example.com");
+  assert.deepEqual(Object.keys(snapshot.identity).sort(), [
+    "email",
+    "name",
+    "numberStatus",
+    "permanentNumber",
+    "searchNumber",
+    "searchNumberExpiresAt",
+    "username",
+    "verifiedAt"
+  ]);
+  assert.equal(JSON.stringify(snapshot.identity).includes(code), false);
+  assert.equal(JSON.stringify(snapshot.profile).includes(code), false);
+  // Raw stored vault record is ciphertext and never contains the code.
+  assert.ok(!String(adapter.peek("active")).includes(code));
+});

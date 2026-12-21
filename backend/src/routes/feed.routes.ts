@@ -101,6 +101,31 @@ feedRouter.post("/external/report", externalReportLimiter, async (request, respo
   response.status(201).json({ reported: true });
 });
 
+const postReportSchema = z.object({
+  postId: z.string().trim().min(1).max(64),
+  reason: z.string().trim().min(1).max(80).optional()
+});
+
+/** POST /v1/feed/posts/report — logs a moderation flag for a native Vyzu post. */
+feedRouter.post("/posts/report", externalReportLimiter, async (request, response) => {
+  const viewer = getAuthenticatedUser(request);
+  const input = postReportSchema.parse(request.body);
+  const post = await prisma.post.findFirst({
+    where: { id: input.postId, deletedAt: null },
+    select: { id: true }
+  });
+  if (!post) throw new HttpError(404, "Post not found");
+  await prisma.report.create({
+    data: {
+      reporterId: viewer.id,
+      targetType: "POST",
+      targetId: post.id,
+      reason: input.reason ?? "POST_REPORT"
+    }
+  });
+  response.status(201).json({ reported: true });
+});
+
 feedRouter.get("/", async (request, response) => {
   const userId = getAuthenticatedUser(request).id;
   const query = z.object({

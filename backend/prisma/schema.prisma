@@ -1148,6 +1148,10 @@ model GroupTopic {
   @@index([topicId])
 }
 
+/// Marketplace listing. Optional Zapstore/NIP-82-inspired metadata fields for
+/// app/software listings (appId, version, publisherName, verifiedBadge,
+/// license, downloadUrl) are specified in docs/hub-listing-schema.md and are
+/// added in a future migration; existing rows stay valid without them.
 model Listing {
   id            String                @id @default(cuid())
   sellerId      String

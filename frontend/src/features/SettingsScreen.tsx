@@ -86,7 +86,7 @@ function RowSwitch({
   hint: string;
   value: boolean;
   onValueChange: (value: boolean) => void;
-  icon?: "shield-checkmark-outline" | "phone-portrait-outline" | "sparkles-outline" | "play-skip-forward-outline" | "play-circle-outline" | "reader-outline" | "compass-outline";
+  icon?: "shield-checkmark-outline" | "phone-portrait-outline" | "sparkles-outline" | "play-skip-forward-outline" | "play-circle-outline" | "reader-outline" | "compass-outline" | "cloud-offline-outline" | "moon-outline";
 }) {
   return (
     <View style={styles.row}>
@@ -392,6 +392,53 @@ export function SettingsScreen({
               <Text style={styles.footnote}>Guests still get the server-enforced preview of 20 Reels before signing in.</Text>
             </View>
 
+            <Text style={styles.sectionLabel}>COMFORT · DATA & AMBIENT MOTION</Text>
+            <View style={styles.card}>
+              <RowSwitch
+                icon="cloud-offline-outline"
+                title="Data-Saver Media"
+                hint={prefs.dataSaver
+                  ? "On. Heavy images, thumbnails and embeds wait for a tap before loading, and the ambient background is paused."
+                  : "Off. Turn on to defer heavy images, thumbnails and embeds until you tap them. Also pauses ambient motion."}
+                value={prefs.dataSaver}
+                onValueChange={(dataSaver) => {
+                  update({ dataSaver });
+                  onNotice(dataSaver ? "Data-Saver Media is on — heavy media loads on tap." : "Data-Saver Media is off.");
+                }}
+              />
+              <View style={styles.divider}>
+                <RowSwitch
+                  icon="moon-outline"
+                  title="Ambient Motion"
+                  hint="Off by default on phones and whenever your device asks for reduced motion. On desktop web, adds a quiet starfield and fireflies that drift toward your cursor — it never blocks clicks or typing."
+                  value={prefs.ambientMotion}
+                  onValueChange={(ambientMotion) => update({ ambientMotion })}
+                />
+              </View>
+              <Text style={styles.footnote}>Ambient Motion respects your system’s “reduce motion” setting and pauses automatically when this tab is hidden or Data-Saver Media is on.</Text>
+            </View>
+
+            <Text style={styles.sectionLabel}>PRIVACY · WHAT STAYS ON YOUR DEVICE</Text>
+            <View style={styles.card}>
+              <View style={styles.boundaryRow}>
+                <View style={styles.boundaryBadgeLocal}><Ionicons name="lock-closed-outline" size={12} color={colors.cyan} /><Text style={styles.boundaryBadgeLocalText}>STRICTLY LOCAL</Text></View>
+                <Text style={styles.boundaryCopy}>Encrypted with AES-GCM-256 in your local vault before anything is written: messages and drafts mirrored to the vault, Saved Vault notes, preferences, saved external bookmarks, muted authors, hidden cards and your cached profile snapshot. Mute and Hide never leave this device.</Text>
+              </View>
+              <View style={styles.divider}>
+                <View style={styles.boundaryBadgeServer}><Ionicons name="cloud-outline" size={12} color={colors.violetLight} /><Text style={styles.boundaryBadgeServerText}>ON VYZU SERVERS</Text></View>
+                <Text style={styles.boundaryCopy}>What’s needed to run your account: your @username, display name and email, Permanent Number (PN), age tier (not your birth date), posts you publish, reactions and comments, moderation reports, and delivery metadata for messages sent to other people. No ad tracking, no contact scraping, no phone sharing without opt-in.</Text>
+              </View>
+              <View style={styles.divider}>
+                <View style={styles.safetyBox}>
+                  <View style={styles.e2eeHead}>
+                    <Ionicons name="shield-checkmark" size={15} color={colors.green} />
+                    <Text style={styles.e2eeTitle}>Child Safety · Zero-NSFW</Text>
+                  </View>
+                  <Text style={styles.e2eeCopy}>Vyzu is not for sexual content involving minors — ever. Zero-NSFW is the default: external feeds are server-filtered before they reach you, and any card can be reported, muted or hidden in one tap. Reports go to moderation; Mute and Hide are instant and local.</Text>
+                </View>
+              </View>
+            </View>
+
             <Text style={styles.sectionLabel}>LOCAL VAULT & BACKUP</Text>
             <View style={styles.card}>
               <View style={styles.vaultHead}>
@@ -653,5 +700,12 @@ const styles = StyleSheet.create({
   backupButtonDisabled: { opacity: 0.55 },
   backupButtonText: { color: "#FFFFFF", fontSize: 10, fontWeight: "800" },
   backupStatus: { flexDirection: "row", alignItems: "flex-start", gap: 7, borderRadius: 11, borderWidth: 1, padding: 9, marginTop: 10 },
-  backupStatusText: { flex: 1, fontSize: 9.5, lineHeight: 14, fontWeight: "600" }
+  backupStatusText: { flex: 1, fontSize: 9.5, lineHeight: 14, fontWeight: "600" },
+  boundaryRow: { gap: 6 },
+  boundaryBadgeLocal: { flexDirection: "row", alignItems: "center", gap: 5, alignSelf: "flex-start", paddingHorizontal: 8, paddingVertical: 4, borderRadius: 99, backgroundColor: "rgba(6,182,212,0.12)", borderWidth: 1, borderColor: "rgba(6,182,212,0.24)" },
+  boundaryBadgeLocalText: { color: colors.cyan, fontSize: 8, fontWeight: "800", letterSpacing: 0.5 },
+  boundaryBadgeServer: { flexDirection: "row", alignItems: "center", gap: 5, alignSelf: "flex-start", paddingHorizontal: 8, paddingVertical: 4, borderRadius: 99, backgroundColor: "rgba(124,58,237,0.12)", borderWidth: 1, borderColor: "rgba(167,139,250,0.24)" },
+  boundaryBadgeServerText: { color: colors.violetLight, fontSize: 8, fontWeight: "800", letterSpacing: 0.5 },
+  boundaryCopy: { color: colors.textMuted, fontSize: 9.5, lineHeight: 14 },
+  safetyBox: { padding: 10, borderRadius: 12, backgroundColor: "rgba(52,211,153,0.06)", borderWidth: 1, borderColor: "rgba(52,211,153,0.2)", gap: 5 }
 });

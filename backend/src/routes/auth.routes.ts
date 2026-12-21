@@ -3,13 +3,26 @@ import { AuthProvider, Prisma } from "@prisma/client";
 import { Router } from "express";
 import { z } from "zod";
 import { authenticate, createSession, getAuthenticatedUser, hashPassword, refreshSession, revokeRefreshToken, verifyPassword } from "../auth";
+import { config } from "../config";
 import { prisma } from "../db";
 import { HttpError } from "../errors";
 import { prepareUserIdentity } from "../number.service";
 import { generateOtpCode, hashOtp, sendEmailOtp, verifyOtpHash } from "../otp.service";
+import {
+  PN_VERIFICATION_GENERIC_ERROR,
+  createPnAuthHandlers,
+  createRedisPnRateStore,
+  type PnRateRedisClient,
+  type PnVerifiedIdentity
+} from "../pn-auth.service";
 import { redisRateLimit } from "../rate-limit";
 import { redis } from "../redis";
-import { resolveSupabaseUser, verifySupabaseAccessToken } from "../supabase-auth.service";
+import {
+  requestSupabaseEmailOtp,
+  resolveSupabaseUser,
+  verifySupabaseAccessToken,
+  verifySupabaseEmailOtp
+} from "../supabase-auth.service";
 
 export const authRouter = Router();
 authRouter.use(redisRateLimit({ windowMs: 60_000, limit: 60, namespace: "auth" }));
@@ -150,6 +163,87 @@ authRouter.post("/otp/email/verify", async (request, response) => {
   const identity = await prepareUserIdentity(user.id);
   if (!identity) throw new HttpError(401, "Invalid or expired sign-in code");
   response.json({ user: identity, ...await createSession(identity) });
+});
+
+// ---------------------------------------------------------------------------
+// Permanent Number (PN) sign-in. PN is only an identifier: every sign-in
+// requires a server-verified Supabase Email OTP sent to the account's email.
+// ---------------------------------------------------------------------------
+// Tight per-IP budgets (10/min, 40/hour) plus per-PN cooldown (60s) and hourly
+// cap (5) enforced inside the handler.
+const pnRequestLimiter = redisRateLimit({ windowMs: 60_000, limit: 10, namespace: "auth-pn-request" });
+const pnRequestHourlyLimiter = redisRateLimit({ windowMs: 60 * 60_000, limit: 40, namespace: "auth-pn-request-hour" });
+const pnVerifyLimiter = redisRateLimit({ windowMs: 15 * 60_000, limit: 40, namespace: "auth-pn-verify" });
+
+async function confirmPnSupabaseIdentity(userId: string, email: string, verified: PnVerifiedIdentity) {
+  const existing = await prisma.authIdentity.findUnique({
+    where: { provider_providerSubject: { provider: AuthProvider.SUPABASE, providerSubject: verified.id } },
+    select: { userId: true }
+  });
+  if (existing && existing.userId !== userId) {
+    throw new HttpError(401, PN_VERIFICATION_GENERIC_ERROR);
+  }
+  const parsed = new Date(verified.emailConfirmedAt);
+  const verifiedAt = Number.isFinite(parsed.getTime()) ? parsed : new Date();
+  await prisma.$transaction(async (transaction) => {
+    if (existing) {
+      await transaction.authIdentity.update({
+        where: { provider_providerSubject: { provider: AuthProvider.SUPABASE, providerSubject: verified.id } },
+        data: { verifiedAt }
+      });
+    } else {
+      await transaction.authIdentity.create({
+        data: {
+          userId,
+          provider: AuthProvider.SUPABASE,
+          providerSubject: verified.id,
+          verifiedAt
+        }
+      });
+    }
+    // A successful mailbox OTP also confirms an existing EMAIL identity.
+    await transaction.authIdentity.updateMany({
+      where: { userId, provider: AuthProvider.EMAIL, providerSubject: email },
+      data: { verifiedAt }
+    });
+  });
+}
+
+const pnAuthHandlers = createPnAuthHandlers({
+  findUserByPn: (pn) => prisma.user.findFirst({
+    where: { permanentNumber: pn, deletedAt: null },
+    select: {
+      id: true,
+      username: true,
+      email: true,
+      identities: { select: { provider: true, providerSubject: true, verifiedAt: true } }
+    }
+  }),
+  isSupabaseConfigured: () => Boolean(config.SUPABASE_URL && config.SUPABASE_ANON_KEY),
+  sendOtp: (email) => requestSupabaseEmailOtp(email),
+  verifyOtp: (input) => verifySupabaseEmailOtp(input),
+  rateStore: createRedisPnRateStore(redis as unknown as PnRateRedisClient),
+  confirmIdentity: (userId, verified) => confirmPnSupabaseIdentity(userId, verified.email, verified),
+  prepareIdentity: (userId) => prepareUserIdentity(userId),
+  createSession: (user) => createSession(user)
+});
+
+/**
+ * POST /v1/auth/pn/request-otp — always returns the same generic 200 for any
+ * well-formed PN. Never reveals whether the PN exists or which email is used.
+ */
+authRouter.post("/pn/request-otp", pnRequestLimiter, pnRequestHourlyLimiter, async (request, response) => {
+  const result = await pnAuthHandlers.requestOtp(request.body);
+  response.status(result.status).json(result.body);
+});
+
+/**
+ * POST /v1/auth/pn/verify-otp — uniform generic 401 for any invalid PN, code
+ * or missing account. Success returns a normal Vyzu session + profile.
+ */
+authRouter.post("/pn/verify-otp", pnVerifyLimiter, async (request, response) => {
+  const result = await pnAuthHandlers.verifyOtp(request.body);
+  response.status(result.status).json(result.body);
 });
 
 /**

@@ -24,13 +24,20 @@ import Animated, {
   withSpring,
   withTiming
 } from "react-native-reanimated";
+import { AmbientBackground } from "../components/AmbientBackground";
 import { AppButton, BrandHeader, Field, GlassCard, Logo } from "../components/Primitives";
 import { MotionSystem } from "../motion/MotionSystem";
-import { fetchMe, signIn, signInWithSupabaseSession, signUp, storeTokens } from "../services/api";
+import { fetchMe, requestPnOtp, signIn, signInWithSupabaseSession, signUp, storeTokens, verifyPnOtp } from "../services/api";
 import {
+  PN_OTP_GENERIC_MESSAGE,
+  PN_OTP_RESEND_SECONDS,
   getPasswordAuthErrorMessage,
+  getPnAuthErrorMessage,
+  isValidPnOtpInput,
   normalizeAuthEmail,
   normalizeAuthUsername,
+  normalizePermanentNumberInput,
+  sanitizePnOtpInput,
   validateSigninInput,
   validateSignupInput
 } from "../services/auth-flow";
@@ -52,6 +59,7 @@ const USERNAME_ICON = <Text style={{ color: colors.textMuted, fontWeight: "700" 
 const EMAIL_ICON = <Ionicons name="mail-outline" size={17} color={colors.textMuted} />;
 const PASSWORD_ICON = <Ionicons name="lock-closed-outline" size={17} color={colors.textMuted} />;
 const OTP_ICON = <Ionicons name="keypad-outline" size={17} color={colors.textMuted} />;
+const PN_ICON = <Ionicons name="keypad-outline" size={17} color={colors.amber} />;
 
 export function SplashScreen() {
   const logoScale = useSharedValue(0.6);
@@ -140,10 +148,12 @@ const AuthModeSwitch = memo(function AuthModeSwitch({
 
 const AuthAlternativeSignins = memo(function AuthAlternativeSignins({
   isTiny,
-  onStartOtp
+  onStartOtp,
+  onStartPn
 }: {
   isTiny: boolean;
   onStartOtp: () => void;
+  onStartPn: () => void;
 }) {
   return (
     <>
@@ -160,6 +170,14 @@ const AuthAlternativeSignins = memo(function AuthAlternativeSignins({
         style={styles.emailOtpButton}
       />
       <Text style={styles.emailOtpHint}>We’ll email a 6-digit code and a magic link. No password needed.</Text>
+      <AppButton
+        title="Sign in with PN"
+        variant="outline"
+        onPress={onStartPn}
+        icon={<Ionicons name="keypad-outline" size={17} color={colors.amber} />}
+        style={styles.pnStartButton}
+      />
+      <Text style={styles.emailOtpHint}>Your Permanent Number identifies the account. A code to its verified email still signs you in.</Text>
       <Pressable onPress={() => showProviderUnavailable("Phone OTP")} style={styles.phoneButton}>
         <Ionicons name="phone-portrait-outline" size={15} color={colors.violetLight} />
         <Text style={styles.phoneButtonText}>Continue with phone</Text>
@@ -193,9 +211,19 @@ const AuthCardPanel = memo(function AuthCardPanel({
   const [otpBusy, setOtpBusy] = useState(false);
   const [otpCooldown, setOtpCooldown] = useState(0);
   const [otpNotice, setOtpNotice] = useState("");
+  const [pnStage, setPnStage] = useState<"off" | "pn" | "code">("off");
+  const [pnInput, setPnInput] = useState("");
+  const [pnCode, setPnCode] = useState("");
+  const [pnBusy, setPnBusy] = useState(false);
+  const [pnCooldown, setPnCooldown] = useState(0);
+  const [pnNotice, setPnNotice] = useState("");
   const callbackHandled = useRef(false);
   const updateOtpCode = useCallback((value: string) => {
     setOtpCode(value.replace(/\D/g, "").slice(0, 6));
+  }, []);
+  // Paste-friendly: keeps digits only and accepts the 6–8 digit Supabase codes.
+  const updatePnCode = useCallback((value: string) => {
+    setPnCode(sanitizePnOtpInput(value));
   }, []);
   const selectSignin = useCallback(() => setMode("signin"), []);
   const selectSignup = useCallback(() => setMode("signup"), []);
@@ -211,6 +239,11 @@ const AuthCardPanel = memo(function AuthCardPanel({
     setOtpCode("");
     setOtpNotice("");
     setOtpCooldown(0);
+    setPnStage("off");
+    setPnInput("");
+    setPnCode("");
+    setPnNotice("");
+    setPnCooldown(0);
   }, [mode]);
 
   useEffect(() => {
@@ -218,6 +251,12 @@ const AuthCardPanel = memo(function AuthCardPanel({
     const timer = setTimeout(() => setOtpCooldown((seconds) => Math.max(0, seconds - 1)), 1000);
     return () => clearTimeout(timer);
   }, [otpCooldown]);
+
+  useEffect(() => {
+    if (pnCooldown <= 0) return;
+    const timer = setTimeout(() => setPnCooldown((seconds) => Math.max(0, seconds - 1)), 1000);
+    return () => clearTimeout(timer);
+  }, [pnCooldown]);
 
   const exchangeSupabaseToken = async (accessToken: string, hints?: { name?: string; username?: string }) => {
     const session = await signInWithSupabaseSession({
@@ -340,16 +379,132 @@ const AuthCardPanel = memo(function AuthCardPanel({
 
   const startOtp = useCallback(() => {
     setOtpStage("email");
+    setPnStage("off");
     setError("");
     setOtpNotice("");
+    setPnNotice("");
   }, []);
+
+  const startPn = useCallback(() => {
+    setPnStage("pn");
+    setOtpStage("off");
+    setError("");
+    setOtpNotice("");
+    setPnNotice("");
+    setPnCode("");
+  }, []);
+
+  const exitPn = () => {
+    setPnStage("off");
+    setPnInput("");
+    setPnCode("");
+    setPnNotice("");
+    setPnCooldown(0);
+    setError("");
+  };
+
+  const requestPnCode = async () => {
+    setError("");
+    setPnNotice("");
+    const normalized = normalizePermanentNumberInput(pnInput);
+    if (!normalized) {
+      setError("Enter a valid Permanent Number, for example PN-23.");
+      return;
+    }
+    setPnBusy(true);
+    try {
+      const result = await requestPnOtp(normalized);
+      // The API intentionally returns the same generic message for every PN.
+      setPnInput(normalized);
+      setPnStage("code");
+      setPnCooldown(PN_OTP_RESEND_SECONDS);
+      setPnNotice(result.message || PN_OTP_GENERIC_MESSAGE);
+      setPnCode("");
+    } catch (reason) {
+      setError(getPnAuthErrorMessage(reason, "request"));
+      if (Platform.OS !== "web") await Haptics.notificationAsync(Haptics.NotificationFeedbackType.Error);
+    } finally {
+      setPnBusy(false);
+    }
+  };
+
+  const submitPnCode = async () => {
+    setError("");
+    const normalized = normalizePermanentNumberInput(pnInput);
+    if (!normalized) {
+      setError("Enter a valid Permanent Number, for example PN-23.");
+      return;
+    }
+    if (!isValidPnOtpInput(pnCode)) {
+      setError("Enter the 6–8 digit code from your email.");
+      return;
+    }
+    setPnBusy(true);
+    try {
+      const session = await verifyPnOtp({ pn: normalized, token: pnCode });
+      await storeTokens(session);
+      const refreshed = await fetchMe().catch(() => null);
+      const result = refreshed ? { ...session, user: refreshed.user } : session;
+      if (Platform.OS !== "web") await Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
+      await onAuthenticated(result);
+    } catch (reason) {
+      setError(getPnAuthErrorMessage(reason, "verify"));
+      if (Platform.OS !== "web") await Haptics.notificationAsync(Haptics.NotificationFeedbackType.Error);
+    } finally {
+      setPnBusy(false);
+    }
+  };
 
   return (
     <Animated.View entering={FadeInUp.duration(400)} style={[styles.authCardWrap, !isCompact && styles.authCardWrapWide]}>
               <GlassCard style={StyleSheet.flatten([styles.authCard, isTiny && styles.authCardTiny])}>
                 <AuthCardBrand mode={mode} isCompact={isCompact} />
                 <AuthModeSwitch mode={mode} onSignin={selectSignin} onSignup={selectSignup} />
-                <Animated.View key={`${mode}-${otpStage}`} entering={FadeIn.duration(160)} style={styles.fields}>
+                <Animated.View key={`${mode}-${otpStage}-${pnStage}`} entering={FadeIn.duration(160)} style={styles.fields}>
+                  {pnStage === "pn" ? (
+                    <>
+                      <Field
+                        label="Permanent Number"
+                        icon={PN_ICON}
+                        value={pnInput}
+                        onChangeText={setPnInput}
+                        placeholder="PN-23"
+                        keyboardType="number-pad"
+                        inputMode="numeric"
+                        maxLength={13}
+                        autoCapitalize="characters"
+                        autoCorrect={false}
+                        textContentType="username"
+                        autoComplete="off"
+                      />
+                      <Text style={styles.otpHint}>Type PN-23 or just 23. Your Permanent Number is public, so it never signs you in alone — we’ll email a one-time code to the address on the account.</Text>
+                    </>
+                  ) : pnStage === "code" ? (
+                    <>
+                      <View style={styles.pnSentRow}>
+                        <View style={styles.otpSentIcon}><Ionicons name="keypad-outline" size={17} color={colors.amber} /></View>
+                        <View style={styles.otpSentCopy}>
+                          <Text style={styles.otpSentLabel}>Permanent Number</Text>
+                          <Text style={styles.pnSentValue}>{pnInput}</Text>
+                        </View>
+                      </View>
+                      <Field
+                        label="Verification code"
+                        icon={OTP_ICON}
+                        value={pnCode}
+                        onChangeText={updatePnCode}
+                        placeholder="6–8 digits"
+                        keyboardType="number-pad"
+                        inputMode="numeric"
+                        maxLength={8}
+                        textContentType="oneTimeCode"
+                        autoComplete="one-time-code"
+                        autoCorrect={false}
+                      />
+                      <Text style={styles.otpHint}>Paste the 6–8 digit code from the email. It expires shortly and can only be used for this Permanent Number.</Text>
+                    </>
+                  ) : (
+                  <>
                   {mode === "signup" ? (
                     <>
                       <View style={[styles.nameRow, isCompact && styles.nameRowCompact]}>
@@ -405,21 +560,64 @@ const AuthCardPanel = memo(function AuthCardPanel({
                       ) : null}
                     </>
                   ) : null}
+                  </>
+                  )}
                 </Animated.View>
-                {otpStage === "off" && mode === "signin" ? <Pressable onPress={() => Alert.alert("Sign in without your password", "Tap “Continue with email code” below. We’ll email a 6-digit code and a magic link that sign you in to your existing Vyzu account.")} style={styles.forgotButton}><Text style={styles.forgotText}>Forgot password?</Text></Pressable> : null}
+                {otpStage === "off" && pnStage === "off" && mode === "signin" ? <Pressable onPress={() => Alert.alert("Sign in without your password", "Tap “Continue with email code” below. We’ll email a 6-digit code and a magic link that sign you in to your existing Vyzu account.")} style={styles.forgotButton}><Text style={styles.forgotText}>Forgot password?</Text></Pressable> : null}
                 <View style={styles.messageSlot}>
                   {error ? (
                     <View accessibilityRole="alert" style={styles.errorBox}><Ionicons name="alert-circle-outline" size={17} color={colors.rose} /><Text style={styles.errorText}>{error}</Text></View>
-                  ) : otpBusy && otpStage === "off" ? (
+                  ) : otpBusy && otpStage === "off" && pnStage === "off" ? (
                     <View style={styles.otpNoticeBox}><Ionicons name="sync-outline" size={16} color={colors.cyan} /><Text style={styles.otpNoticeText}>Signing you in from your email link…</Text></View>
+                  ) : pnNotice && pnStage !== "off" ? (
+                    <View style={styles.pnNoticeBox}><Ionicons name="shield-checkmark-outline" size={16} color={colors.amber} /><Text style={styles.otpNoticeText}>{pnNotice}</Text></View>
                   ) : otpNotice && otpStage !== "off" ? (
                     <View style={styles.otpNoticeBox}><Ionicons name="mail-outline" size={16} color={colors.cyan} /><Text style={styles.otpNoticeText}>{otpNotice}</Text></View>
                   ) : null}
                 </View>
-                {otpStage === "off" ? (
+                {pnStage === "pn" ? (
+                  <>
+                    <AppButton
+                      title="Send verification code"
+                      onPress={() => void requestPnCode()}
+                      loading={pnBusy}
+                      disabled={!pnInput.trim()}
+                      icon={<Ionicons name="paper-plane-outline" size={17} color="#FFFFFF" />}
+                    />
+                    <Text style={styles.otpHint}>If that Permanent Number is registered with a verified email, a one-time code is on its way. Nothing here reveals whether it exists.</Text>
+                    <Pressable onPress={exitPn} style={styles.otpBackButton}>
+                      <Ionicons name="arrow-back" size={14} color={colors.textMuted} />
+                      <Text style={styles.otpBackText}>Use password instead</Text>
+                    </Pressable>
+                  </>
+                ) : pnStage === "code" ? (
+                  <>
+                    <AppButton
+                      title="Verify & sign in"
+                      onPress={() => void submitPnCode()}
+                      loading={pnBusy}
+                      disabled={!isValidPnOtpInput(pnCode)}
+                      icon={<Ionicons name="shield-checkmark-outline" size={17} color="#FFFFFF" />}
+                    />
+                    <View style={styles.resendRow}>
+                      <Pressable disabled={pnCooldown > 0 || pnBusy} onPress={() => void requestPnCode()}>
+                        <Text style={[styles.resendText, pnCooldown > 0 && styles.resendTextDisabled]}>
+                          {pnCooldown > 0 ? `Resend code in ${pnCooldown}s` : "Resend code"}
+                        </Text>
+                      </Pressable>
+                      <Pressable disabled={pnBusy} onPress={() => { setPnStage("pn"); setPnCode(""); setPnNotice(""); setError(""); }}>
+                        <Text style={styles.resendText}>Change PN</Text>
+                      </Pressable>
+                    </View>
+                    <Pressable onPress={exitPn} style={styles.otpBackButton}>
+                      <Ionicons name="arrow-back" size={14} color={colors.textMuted} />
+                      <Text style={styles.otpBackText}>Use password instead</Text>
+                    </Pressable>
+                  </>
+                ) : otpStage === "off" ? (
                   <>
                     <AppButton title={mode === "signin" ? "Sign in" : "Create account"} onPress={submit} loading={busy} disabled={!email || !password || (mode === "signup" && (!username || !displayName))} icon={<Ionicons name="arrow-forward" size={17} color="#FFFFFF" />} />
-                    <AuthAlternativeSignins isTiny={isTiny} onStartOtp={startOtp} />
+                    <AuthAlternativeSignins isTiny={isTiny} onStartOtp={startOtp} onStartPn={startPn} />
                   </>
                 ) : otpStage === "email" ? (
                   <>
@@ -547,7 +745,8 @@ export function AuthScreen({
   return (
     <View style={[styles.authRoot, webShellStyle]}>
       <AuthBackdrop />
-      <KeyboardAvoidingView style={styles.authKeyboard} behavior={Platform.OS === "ios" ? "padding" : undefined}>
+      <AmbientBackground />
+      <KeyboardAvoidingView style={[styles.authKeyboard, styles.authAboveAmbient]} behavior={Platform.OS === "ios" ? "padding" : undefined}>
         <ScrollView
           style={[styles.authScrollView, webVerticalScrollStyle]}
           contentContainerStyle={[styles.authScroll, isCompact && styles.authScrollCompact, { paddingHorizontal: isTiny ? 12 : isCompact ? 18 : 36, paddingTop: Math.min(isCompact ? 28 : 30, height * 0.05) }]}
@@ -589,6 +788,7 @@ const styles = StyleSheet.create({
   floatingSparkOne: { position: "absolute", width: 5, height: 5, borderRadius: 3, backgroundColor: colors.cyan, top: "18%", right: "17%", opacity: 0.72 },
   floatingSparkTwo: { position: "absolute", width: 4, height: 4, borderRadius: 2, backgroundColor: colors.violetLight, bottom: "19%", left: "11%", opacity: 0.7 },
   authKeyboard: { flex: 1, minHeight: 0 },
+  authAboveAmbient: { zIndex: 1 },
   authScrollView: { flex: 1, minHeight: 0 },
   authScroll: { minHeight: "100%", justifyContent: "space-between", alignItems: "center", paddingHorizontal: 36, paddingTop: 30, paddingBottom: 20 },
   authScrollCompact: { paddingHorizontal: 18, paddingTop: 28, paddingBottom: 16 },
@@ -659,6 +859,10 @@ const styles = StyleSheet.create({
   otpBackButton: { flexDirection: "row", alignItems: "center", justifyContent: "center", gap: 6, marginTop: 13, paddingVertical: 4 },
   otpBackText: { color: colors.textMuted, fontSize: 11, fontWeight: "600" },
   emailOtpButton: { marginTop: 12 },
+  pnStartButton: { marginTop: 10 },
+  pnSentRow: { flexDirection: "row", alignItems: "center", gap: 10, padding: 11, borderRadius: 12, backgroundColor: "rgba(250,204,21,0.07)", borderWidth: 1, borderColor: "rgba(250,204,21,0.2)" },
+  pnSentValue: { color: colors.text, fontSize: 13, fontWeight: "700", marginTop: 2, letterSpacing: 0.4 },
+  pnNoticeBox: { flexDirection: "row", alignItems: "center", gap: 8, padding: 11, borderRadius: 12, backgroundColor: "rgba(250,204,21,0.06)", borderWidth: 1, borderColor: "rgba(250,204,21,0.18)" },
   emailOtpHint: { color: colors.textQuiet, fontSize: 9.5, lineHeight: 14, textAlign: "center", marginTop: 7 },
   resendRow: { flexDirection: "row", alignItems: "center", justifyContent: "space-between", marginTop: 14, paddingHorizontal: 2 },
   resendText: { color: colors.violetLight, fontSize: 11, fontWeight: "600" },

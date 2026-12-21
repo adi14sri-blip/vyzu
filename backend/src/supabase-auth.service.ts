@@ -124,6 +124,117 @@ export async function verifySupabaseAccessToken(
   return { id, email, emailConfirmedAt: payload.email_confirmed_at as string };
 }
 
+interface SupabaseVerifyPayload extends SupabaseUserResponse {
+  confirmed_at?: unknown;
+  user?: SupabaseUserResponse & { confirmed_at?: unknown };
+}
+
+function extractVerifiedUser(payload: SupabaseUserResponse & { confirmed_at?: unknown } | undefined): VerifiedSupabaseUser | null {
+  if (!payload) return null;
+  const id = typeof payload.id === "string" ? payload.id.trim() : "";
+  const email = typeof payload.email === "string" ? payload.email.trim().toLowerCase() : "";
+  const confirmedEmailAt = typeof payload.email_confirmed_at === "string" && payload.email_confirmed_at.length > 0
+    ? payload.email_confirmed_at
+    : null;
+  const confirmedAt = typeof payload.confirmed_at === "string" && payload.confirmed_at.length > 0
+    ? payload.confirmed_at
+    : null;
+  if (!id || !email || (!confirmedEmailAt && !confirmedAt)) return null;
+  return { id, email, emailConfirmedAt: confirmedEmailAt ?? (confirmedAt as string) };
+}
+
+/**
+ * Triggers Supabase's Email OTP (code + magic link) for an existing Supabase
+ * user. `create_user: false` means unknown emails are never auto-registered.
+ * Errors are intentionally generic and never echo the destination email.
+ */
+export async function requestSupabaseEmailOtp(
+  email: string,
+  options: SupabaseVerificationOptions = {}
+): Promise<void> {
+  const { url, anonKey } = assertSupabaseConfigured(options);
+  const destination = email.trim().toLowerCase();
+  if (!destination) throw new HttpError(400, "A destination email is required");
+
+  const fetchImpl = options.fetchImpl ?? fetch;
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 10_000);
+  let response: Response;
+  try {
+    response = await fetchImpl(`${url}/auth/v1/otp`, {
+      method: "POST",
+      headers: {
+        apikey: anonKey,
+        "content-type": "application/json",
+        accept: "application/json"
+      },
+      body: JSON.stringify({ email: destination, create_user: false }),
+      signal: controller.signal
+    });
+  } catch {
+    throw new HttpError(503, "Verification email delivery is temporarily unavailable");
+  } finally {
+    clearTimeout(timeout);
+  }
+  if (!response.ok) {
+    throw new HttpError(503, "Verification email delivery is temporarily unavailable");
+  }
+}
+
+/**
+ * Verifies a Supabase Email OTP server-side. Returns the verified Supabase
+ * user (with a confirmed email) or `null` for any invalid/expired code. The
+ * caller must still match the returned email to the account it looked up.
+ */
+export async function verifySupabaseEmailOtp(
+  input: { email: string; token: string },
+  options: SupabaseVerificationOptions = {}
+): Promise<VerifiedSupabaseUser | null> {
+  const { url, anonKey } = assertSupabaseConfigured(options);
+  const destination = input.email.trim().toLowerCase();
+  const token = input.token.trim();
+  if (!destination || !/^\d{6,8}$/.test(token)) return null;
+
+  const fetchImpl = options.fetchImpl ?? fetch;
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 10_000);
+  let response: Response;
+  try {
+    response = await fetchImpl(`${url}/auth/v1/verify`, {
+      method: "POST",
+      headers: {
+        apikey: anonKey,
+        "content-type": "application/json",
+        accept: "application/json"
+      },
+      body: JSON.stringify({ email: destination, token, type: "email" }),
+      signal: controller.signal
+    });
+  } catch {
+    throw new HttpError(503, "Verification is temporarily unavailable");
+  } finally {
+    clearTimeout(timeout);
+  }
+
+  if (response.status === 400 || response.status === 401 || response.status === 403 || response.status === 404 || response.status === 422) {
+    return null;
+  }
+  if (!response.ok) {
+    throw new HttpError(503, "Verification is temporarily unavailable");
+  }
+
+  let payload: SupabaseVerifyPayload;
+  try {
+    payload = await response.json() as SupabaseVerifyPayload;
+  } catch {
+    return null;
+  }
+  const candidate = payload.user && typeof payload.user === "object" ? payload.user : payload;
+  const verified = extractVerifiedUser(candidate);
+  if (!verified || verified.email !== destination) return null;
+  return verified;
+}
+
 function sanitizeHandle(value: string): string {
   return value
     .toLowerCase()

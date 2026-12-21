@@ -17,6 +17,7 @@ import { LinearGradient } from "expo-linear-gradient";
 import * as Haptics from "expo-haptics";
 import Animated, { FadeIn, FadeOut, useSharedValue, withSpring } from "react-native-reanimated";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
+import { AmbientBackground } from "../src/components/AmbientBackground";
 import { AppButton, BrandHeader, GlassSurface } from "../src/components/Primitives";
 import { NumberBadge } from "../src/components/NumberBadge";
 import { MotionSystem } from "../src/motion/MotionSystem";
@@ -402,7 +403,8 @@ export default function AppIndex() {
         <LinearGradient colors={["rgba(124,58,237,0.16)", "rgba(124,58,237,0.025)", "transparent"]} style={[styles.ambientViolet, isCompactViewport && { width, height: width, left: 0 }]} />
         <LinearGradient colors={["rgba(6,182,212,0.12)", "rgba(6,182,212,0.02)", "transparent"]} style={[styles.ambientCyan, isCompactViewport && { width, height: width, right: 0 }]} />
       </View>
-      <View style={styles.appFrame}>
+      <AmbientBackground />
+      <View style={[styles.appFrame, styles.appFrameAboveAmbient]}>
         {isDesktop ? (
           <SideNav
             tabs={visibleTabs}
@@ -698,6 +700,7 @@ function Celebration() {
 const styles = StyleSheet.create({
   shell: { flex: 1, minHeight: 0, backgroundColor: colors.background },
   appFrame: { flex: 1, minHeight: 0, flexDirection: "row", alignSelf: "center", width: "100%", maxWidth: 1440, backgroundColor: "transparent", overflow: "hidden" },
+  appFrameAboveAmbient: { zIndex: 1 },
   ambientViolet: { position: "absolute", top: "4%", left: -180, width: 440, height: 440, borderRadius: 220 },
   ambientCyan: { position: "absolute", right: 0, bottom: "8%", width: 420, height: 420, borderRadius: 210 },
   mobileMain: { flex: 1, minHeight: 0, minWidth: 0, flexDirection: "column", maxWidth: 820, width: "100%", marginHorizontal: "auto", borderLeftWidth: Platform.OS === "web" ? 1 : 0, borderRightWidth: Platform.OS === "web" ? 1 : 0, borderColor: colors.border, backgroundColor: "transparent", overflow: "hidden" },

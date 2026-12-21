@@ -962,6 +962,7 @@ export function ReelsScreen({
                   item={reel}
                   variant="reel"
                   playing={playingPeerId === reel.id}
+                  dataSaver={prefs.dataSaver}
                   paused={paused || Boolean(commentsPost) || liveVisible || chatOpen || showTuner || clearMode || showLimitGate}
                   onPlay={() => handlePeerTubeTap(reel)}
                   onStop={() => setPlayingPeerId((current) => (current === reel.id ? null : current))}

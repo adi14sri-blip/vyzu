@@ -13,6 +13,7 @@ import { Ionicons } from "@expo/vector-icons";
 import { LinearGradient } from "expo-linear-gradient";
 import { SafeAreaView } from "react-native-safe-area-context";
 import { PeerTubeEmbedSurface } from "./PeerTubeEmbedSurface";
+import { colors } from "../theme/tokens";
 import type { ReelItem } from "../services/api";
 
 export type PeerTubePlayerVariant = "card" | "reel";
@@ -57,6 +58,7 @@ const PeerTubePlayer = memo(function PeerTubePlayer({
   variant,
   playing,
   paused = false,
+  dataSaver = false,
   onPlay,
   onStop
 }: {
@@ -66,6 +68,8 @@ const PeerTubePlayer = memo(function PeerTubePlayer({
   playing: boolean;
   /** External overlays (comments, live rooms, tuner) pause by unmounting the embed. */
   paused?: boolean;
+  /** Data-Saver Media: skip the remote thumbnail; tapping Play still works and loads the embed on demand. */
+  dataSaver?: boolean;
   onPlay: () => void;
   onStop?: () => void;
 }) {
@@ -86,11 +90,17 @@ const PeerTubePlayer = memo(function PeerTubePlayer({
 
   return (
     <View style={[styles.root, card ? styles.cardRoot : StyleSheet.absoluteFill]}>
-      {thumbnail ? (
+      {thumbnail && !dataSaver ? (
         <Image source={{ uri: thumbnail }} resizeMode="cover" style={StyleSheet.absoluteFill} />
       ) : (
         <LinearGradient colors={["#312E81", "#0E7490"]} start={{ x: 0.1, y: 1 }} end={{ x: 0.9, y: 0 }} style={StyleSheet.absoluteFill} />
       )}
+      {thumbnail && dataSaver && card && !showWebEmbed ? (
+        <View pointerEvents="none" style={styles.saverBadge}>
+          <Ionicons name="cloud-offline-outline" size={10} color={colors.textMuted} />
+          <Text style={styles.saverBadgeText}>Thumbnail paused · Data-Saver</Text>
+        </View>
+      ) : null}
 
       {showWebEmbed ? (
         safeEmbedUrl ? (
@@ -236,6 +246,8 @@ const styles = StyleSheet.create({
   cardFooter: { position: "absolute", left: 10, right: 10, bottom: 9, zIndex: 4, gap: 2 },
   cardTitle: { color: "#FFFFFF", fontSize: 12.5, lineHeight: 16, fontWeight: "800", textShadowColor: "rgba(0,0,0,0.55)", textShadowRadius: 8 },
   cardMeta: { color: "rgba(255,255,255,0.72)", fontSize: 8.5, fontWeight: "600" },
+  saverBadge: { position: "absolute", top: 9, left: 9, zIndex: 4, flexDirection: "row", alignItems: "center", gap: 4, paddingHorizontal: 7, paddingVertical: 3, borderRadius: 7, backgroundColor: "rgba(9,9,11,0.72)", borderWidth: 1, borderColor: colors.border },
+  saverBadgeText: { color: colors.textMuted, fontSize: 8, fontWeight: "700" },
   cardClose: { position: "absolute", top: 8, right: 8, zIndex: 5, width: 28, height: 28, borderRadius: 14, alignItems: "center", justifyContent: "center", backgroundColor: "rgba(9,9,11,0.72)", borderWidth: 1, borderColor: "rgba(255,255,255,0.28)" },
   modalRoot: { flex: 1, backgroundColor: "#07070B" },
   modalHeader: { flexDirection: "row", alignItems: "center", gap: 10, paddingHorizontal: 14, paddingVertical: 10 },

@@ -37,9 +37,12 @@ import {
   fetchMediaPlayback,
   fetchPeerTubeFeed,
   getApiUrl,
+  getFeedHygiene,
   getReportedBlueskyIds,
   getReportedPeerTubeIds,
   likeExternalItem,
+  reportPost,
+  saveFeedHygiene,
   rememberReportedBlueskyId,
   rememberReportedPeerTubeId,
   removeReaction,
@@ -50,6 +53,19 @@ import {
   updateReaction
 } from "../services/api";
 import type { ExternalCommentsSheetProps, ExternalOriginTarget, ExternalSheetSource } from "./ExternalCommentsSheet";
+import {
+  EMPTY_FEED_HYGIENE,
+  blueskyAuthorKey,
+  blueskyItemKey,
+  filterFeedHygiene,
+  peerTubeAuthorKey,
+  peerTubeItemKey,
+  withHiddenItem,
+  withMutedAuthor,
+  vyzuAuthorKey,
+  vyzuItemKey,
+  type FeedHygieneState
+} from "../services/feed-hygiene";
 import { usePreferences } from "../services/preferences";
 import { colors, radius, spacing } from "../theme/tokens";
 import { webVerticalScrollStyle } from "../theme/web-scroll";
@@ -90,7 +106,10 @@ const PostCard = memo(function PostCard({
   authenticated,
   onComment,
   onSignIn,
-  onNotice
+  onNotice,
+  onReport,
+  onMuteAuthor,
+  onHide
 }: {
   post: FeedPost;
   index: number;
@@ -98,11 +117,18 @@ const PostCard = memo(function PostCard({
   onComment: (post: FeedPost) => void;
   onSignIn: () => void;
   onNotice: (message: string) => void;
+  onReport: (post: FeedPost) => void;
+  onMuteAuthor: (post: FeedPost) => void;
+  onHide: (post: FeedPost) => void;
 }) {
   const [liked, setLiked] = useState(false);
   const [count, setCount] = useState(post._count?.reactions ?? 0);
   const [mediaUrl, setMediaUrl] = useState<string | null>(null);
+  const [mediaRevealed, setMediaRevealed] = useState(false);
   const { prefs } = usePreferences();
+  const hasImage = Boolean(post.media?.some((item) => item.mediaAsset.kind === "IMAGE" && item.mediaAsset.status === "READY"));
+  // Data-Saver Media: don't even request the playback URL until the viewer taps.
+  const shouldLoadMedia = hasImage && (!prefs.dataSaver || mediaRevealed);
   const initials = post.author.displayName.split(" ").map((name) => name[0]).join("").slice(0, 2).toUpperCase();
   const colorset = index % 3 === 0 ? ["#7C3AED", "#EC4899"] as const : index % 3 === 1 ? ["#0891B2", "#2563EB"] as const : ["#F97316", "#E11D48"] as const;
   const time = useMemo(() => {
@@ -115,8 +141,8 @@ const PostCard = memo(function PostCard({
   useEffect(() => {
     let active = true;
     const asset = post.media?.find((item) => item.mediaAsset.kind === "IMAGE" && item.mediaAsset.status === "READY");
-    if (!asset) {
-      setMediaUrl(null);
+    if (!asset || !shouldLoadMedia) {
+      if (!shouldLoadMedia) setMediaUrl(null);
       return;
     }
     fetchMediaPlayback(asset.mediaAsset.id)
@@ -127,7 +153,7 @@ const PostCard = memo(function PostCard({
         if (active) onNotice(error instanceof Error ? error.message : "Could not load this image.");
       });
     return () => { active = false; };
-  }, [post.media, onNotice]);
+  }, [post.media, onNotice, shouldLoadMedia]);
 
   const toggleLike = async () => {
     if (!authenticated) {
@@ -176,10 +202,20 @@ const PostCard = memo(function PostCard({
               ) : null}
             </View>
           </View>
-          <Pressable onPress={() => onNotice("More post actions are coming soon.")} hitSlop={9} accessibilityLabel="More post actions"><Ionicons name="ellipsis-horizontal" size={21} color={colors.textMuted} /></Pressable>
+          <Pressable onPress={() => onHide(post)} hitSlop={9} accessibilityRole="button" accessibilityLabel={`Hide post by ${post.author.displayName}`}><Ionicons name="eye-off-outline" size={19} color={colors.textMuted} /></Pressable>
         </View>
         {post.caption ? <Text style={[styles.postCaption, { fontSize: prefs.fontSize, lineHeight: Math.round(prefs.fontSize * 1.5) }]}>{post.caption}</Text> : null}
-        {mediaUrl ? (
+        {hasImage && prefs.dataSaver && !mediaRevealed ? (
+          <Pressable
+            onPress={() => setMediaRevealed(true)}
+            style={[imagePostArtworkStyle, styles.saverPlaceholder]}
+            accessibilityRole="button"
+            accessibilityLabel="Data-Saver paused this image. Tap to load it."
+          >
+            <Ionicons name="cloud-offline-outline" size={20} color={colors.textMuted} />
+            <Text style={styles.saverPlaceholderText}>Data-Saver · tap to load image</Text>
+          </Pressable>
+        ) : mediaUrl ? (
           <Pressable onPress={() => { void toggleLike(); }} accessibilityLabel="React to this post">
             <Image source={{ uri: mediaUrl }} resizeMode="cover" style={imagePostArtworkStyle} />
           </Pressable>
@@ -192,6 +228,11 @@ const PostCard = memo(function PostCard({
           <Pressable onPress={() => { void toggleLike(); }} style={styles.postAction} accessibilityRole="button" accessibilityLabel={liked ? "Remove your love reaction" : "Love this post"}><Ionicons name={liked ? "heart" : "heart-outline"} size={20} color={liked ? colors.rose : colors.textMuted} /><Text style={[styles.actionText, liked && { color: colors.rose }]}>Love</Text></Pressable>
           <Pressable onPress={reply} style={styles.postAction} accessibilityRole="button" accessibilityLabel="Reply to this post"><Ionicons name="chatbubble-ellipses-outline" size={19} color={colors.textMuted} /><Text style={styles.actionText}>Reply</Text></Pressable>
           <Pressable onPress={() => onNotice("Sharing posts in messages is coming soon.")} style={styles.postAction} accessibilityRole="button" accessibilityLabel="Send this post"><Ionicons name="paper-plane-outline" size={19} color={colors.textMuted} /><Text style={styles.actionText}>Send</Text></Pressable>
+        </View>
+        <View style={styles.postHygieneRow}>
+          <Pressable onPress={() => onReport(post)} style={styles.postHygieneButton} hitSlop={6} accessibilityRole="button" accessibilityLabel="Report this post"><Ionicons name="flag-outline" size={12} color={colors.textMuted} /><Text style={styles.postHygieneText}>Report</Text></Pressable>
+          <Pressable onPress={() => onMuteAuthor(post)} style={styles.postHygieneButton} hitSlop={6} accessibilityRole="button" accessibilityLabel={`Mute author @${post.author.username}`}><Ionicons name="volume-mute-outline" size={12} color={colors.textMuted} /><Text style={styles.postHygieneText}>Mute author</Text></Pressable>
+          <Pressable onPress={() => onHide(post)} style={styles.postHygieneButton} hitSlop={6} accessibilityRole="button" accessibilityLabel="Hide this post"><Ionicons name="eye-off-outline" size={12} color={colors.textMuted} /><Text style={styles.postHygieneText}>Hide</Text></Pressable>
         </View>
       </GlassSurface>
     </Animated.View>
@@ -237,6 +278,9 @@ export function HomeScreen({
   const [ageGateVisible, setAgeGateVisible] = useState(false);
   const [reportingPeerId, setReportingPeerId] = useState<string | null>(null);
   const [reportingBlueskyId, setReportingBlueskyId] = useState<string | null>(null);
+  const [hygiene, setHygiene] = useState<FeedHygieneState>(EMPTY_FEED_HYGIENE);
+  const hygieneRef = useRef<FeedHygieneState>(EMPTY_FEED_HYGIENE);
+  const [reportingNativeId, setReportingNativeId] = useState<string | null>(null);
   const pendingPeerPlayRef = useRef<string | null>(null);
   const listRef = useRef<FlatList<HomeFeedEntry>>(null);
   const scrollOffsetRef = useRef(0);
@@ -244,6 +288,27 @@ export function HomeScreen({
   const { prefs } = usePreferences();
   const { width } = useWindowDimensions();
   const maxWidth = width > 800 ? 680 : 620;
+
+  // Device-local muted authors + hidden cards, loaded once and persisted on tap.
+  useEffect(() => {
+    let active = true;
+    void getFeedHygiene().then((loaded) => {
+      if (!active) return;
+      hygieneRef.current = loaded;
+      setHygiene(loaded);
+    });
+    return () => { active = false; };
+  }, []);
+
+  const updateHygiene = useCallback((mutator: (current: FeedHygieneState) => FeedHygieneState) => {
+    setHygiene((current) => {
+      const next = mutator(current);
+      if (next === current) return current;
+      hygieneRef.current = next;
+      void saveFeedHygiene(next);
+      return next;
+    });
+  }, []);
 
   const applyInteraction = useCallback((summary: ExternalInteractionSummary) => {
     interactionsRef.current = { ...interactionsRef.current, [summary.externalId]: summary };
@@ -524,6 +589,73 @@ export function HomeScreen({
     }
   };
 
+  // --- 1-tap feed hygiene (Report / Mute author / Hide) -------------------
+  const hideBlueskyItem = useCallback((item: BlueskyFeedItem) => {
+    const key = blueskyItemKey(item.id);
+    if (!key) return;
+    updateHygiene((current) => withHiddenItem(current, key));
+    onNotice("Hidden on this device.");
+  }, [onNotice, updateHygiene]);
+
+  const muteBlueskyAuthor = useCallback((item: BlueskyFeedItem) => {
+    const key = blueskyAuthorKey(item.author.handle || item.author.username);
+    if (!key) return;
+    updateHygiene((current) => withMutedAuthor(current, key));
+    onNotice(`Muted @${item.author.handle || item.author.username}. Their posts are hidden on this device.`);
+  }, [onNotice, updateHygiene]);
+
+  const hidePeerTubeItem = useCallback((item: ReelItem) => {
+    const key = peerTubeItemKey(item.externalId, item.id);
+    if (!key) return;
+    setPlayingPeerId((current) => (current === item.id ? null : current));
+    updateHygiene((current) => withHiddenItem(current, key));
+    onNotice("Hidden on this device.");
+  }, [onNotice, updateHygiene]);
+
+  const mutePeerTubeAuthor = useCallback((item: ReelItem) => {
+    const key = peerTubeAuthorKey(item.instance, item.channel?.name ?? item.channel?.displayName ?? item.author?.username);
+    if (!key) {
+      onNotice("This video doesn’t list an author to mute.");
+      return;
+    }
+    setPlayingPeerId((current) => (current === item.id ? null : current));
+    updateHygiene((current) => withMutedAuthor(current, key));
+    onNotice(`Muted ${item.channel?.displayName ?? item.attribution ?? "this channel"}. Their videos are hidden on this device.`);
+  }, [onNotice, updateHygiene]);
+
+  const hideNativePost = useCallback((post: FeedPost) => {
+    const key = vyzuItemKey(post.id);
+    if (!key) return;
+    updateHygiene((current) => withHiddenItem(current, key));
+    onNotice("Post hidden on this device.");
+  }, [onNotice, updateHygiene]);
+
+  const muteNativeAuthor = useCallback((post: FeedPost) => {
+    const key = vyzuAuthorKey(post.author.id, post.author.username);
+    if (!key) return;
+    updateHygiene((current) => withMutedAuthor(current, key));
+    onNotice(`Muted @${post.author.username}. Their posts are hidden on this device.`);
+  }, [onNotice, updateHygiene]);
+
+  const reportNativePost = useCallback(async (post: FeedPost) => {
+    if (reportingNativeId) return;
+    if (!authenticated) {
+      onSignIn();
+      return;
+    }
+    setReportingNativeId(post.id);
+    try {
+      await reportPost({ postId: post.id, reason: "COMMUNITY_REPORT" });
+      const key = vyzuItemKey(post.id);
+      if (key) updateHygiene((current) => withHiddenItem(current, key));
+      onNotice("Reported to moderation and hidden from your feed.");
+    } catch (cause) {
+      onNotice(cause instanceof Error ? cause.message : "Could not send this report. Try again.");
+    } finally {
+      setReportingNativeId(null);
+    }
+  }, [authenticated, onNotice, onSignIn, reportingNativeId, updateHygiene]);
+
   const blueskyInteractions = useMemo(() => {
     const map: Record<string, BlueskyCardInteraction> = {};
     for (const item of blueskyItems) {
@@ -548,11 +680,14 @@ export function HomeScreen({
           index={index}
           fontSize={prefs.fontSize}
           reporting={reportingBlueskyId === item.post.id}
+          dataSaver={prefs.dataSaver}
           interaction={blueskyInteractions[item.post.id] ?? EMPTY_INTERACTION}
           onToggleLike={toggleBlueskyLike}
           onToggleSave={toggleBlueskySave}
           onOpenComments={openBlueskyComments}
           onReport={reportBlueskyItem}
+          onMuteAuthor={muteBlueskyAuthor}
+          onHide={hideBlueskyItem}
         />
       );
     }
@@ -564,30 +699,60 @@ export function HomeScreen({
         onComment={onComment}
         onSignIn={onSignIn}
         onNotice={onNotice}
+        onReport={(target) => { void reportNativePost(target); }}
+        onMuteAuthor={muteNativeAuthor}
+        onHide={hideNativePost}
       />
     );
   }, [
     authenticated,
     blueskyInteractions,
+    hideBlueskyItem,
+    hideNativePost,
+    muteBlueskyAuthor,
+    muteNativeAuthor,
     onComment,
     onNotice,
     onSignIn,
     openBlueskyComments,
+    prefs.dataSaver,
     prefs.fontSize,
     reportBlueskyItem,
+    reportNativePost,
     reportingBlueskyId,
     toggleBlueskyLike,
     toggleBlueskySave
   ]);
 
-  const basePosts = useMemo(() => (authenticated ? posts : []), [posts, authenticated]);
+  const basePosts = useMemo(() => {
+    const native = authenticated ? posts : [];
+    return filterFeedHygiene(native, hygiene, (post) => ({
+      authorKeys: [vyzuAuthorKey(post.author.id, post.author.username)],
+      itemKeys: [vyzuItemKey(post.id)]
+    }));
+  }, [posts, authenticated, hygiene]);
   const displayPosts = useMemo(
     () => (feedFilter === "topics" ? basePosts.filter((post) => /#\w+/.test(post.caption ?? "")) : basePosts),
     [basePosts, feedFilter]
   );
+  // Muted authors and hidden cards are filtered before anything reaches the list.
+  const visibleBlueskyItems = useMemo(
+    () => filterFeedHygiene(blueskyItems, hygiene, (item) => ({
+      authorKeys: [blueskyAuthorKey(item.author.handle || item.author.username)],
+      itemKeys: [blueskyItemKey(item.id)]
+    })),
+    [blueskyItems, hygiene]
+  );
+  const visiblePeerTubeItems = useMemo(
+    () => filterFeedHygiene(peerTubeItems, hygiene, (item) => ({
+      authorKeys: [peerTubeAuthorKey(item.instance, item.channel?.name ?? item.channel?.displayName ?? item.author?.username)],
+      itemKeys: [peerTubeItemKey(item.externalId, item.id)]
+    })),
+    [peerTubeItems, hygiene]
+  );
   const displayBluesky = useMemo(
-    () => (feedFilter === "topics" ? blueskyItems.filter((item) => /#\w+/.test(item.text)) : blueskyItems),
-    [blueskyItems, feedFilter]
+    () => (feedFilter === "topics" ? visibleBlueskyItems.filter((item) => /#\w+/.test(item.text)) : visibleBlueskyItems),
+    [visibleBlueskyItems, feedFilter]
   );
   const normalizedQuery = searchQuery.trim().toLocaleLowerCase();
   const filteredPosts = useMemo(
@@ -708,7 +873,7 @@ export function HomeScreen({
         })}
         <Pressable onPress={onRefresh} style={styles.refreshButton} accessibilityLabel="Refresh feed"><Ionicons name="refresh-outline" size={16} color={refreshing ? colors.violetLight : colors.textQuiet} /></Pressable>
       </View>
-      {authenticated && peerTubeItems.length > 0 ? (
+      {authenticated && visiblePeerTubeItems.length > 0 ? (
         <View style={styles.peerTubeSection}>
           <View style={styles.peerTubeHeading}>
             <View style={styles.peerTubeHeadingIcon}><Ionicons name="play-circle-outline" size={16} color={colors.amber} /></View>
@@ -716,10 +881,10 @@ export function HomeScreen({
               <Text style={styles.peerTubeHeadingTitle}>From PeerTube</Text>
               <Text style={styles.peerTubeHeadingCopy}>Free &amp; open videos · safely filtered for your age group</Text>
             </View>
-            <Text style={styles.peerTubeCount}>{peerTubeItems.length}</Text>
+            <Text style={styles.peerTubeCount}>{visiblePeerTubeItems.length}</Text>
           </View>
           <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={styles.peerTubeRail}>
-            {peerTubeItems.map((item) => {
+            {visiblePeerTubeItems.map((item) => {
               const summary = externalInteractions[item.id];
               const liked = summary?.likedByMe ?? false;
               const saved = summary?.bookmarkedByMe ?? false;
@@ -732,6 +897,7 @@ export function HomeScreen({
                       item={item}
                       variant="card"
                       playing={playingPeerId === item.id}
+                      dataSaver={prefs.dataSaver}
                       onPlay={() => handlePeerTubeTap(item)}
                       onStop={() => setPlayingPeerId((current) => (current === item.id ? null : current))}
                     />
@@ -787,6 +953,26 @@ export function HomeScreen({
                         <Ionicons name="flag-outline" size={12} color={colors.textMuted} />
                         <Text style={styles.peerTubeReportText}>{reportingPeerId === item.id ? "Reporting…" : "Report"}</Text>
                       </Pressable>
+                      <Pressable
+                        onPress={() => mutePeerTubeAuthor(item)}
+                        style={styles.peerTubeReport}
+                        hitSlop={6}
+                        accessibilityRole="button"
+                        accessibilityLabel={`Mute ${item.channel?.displayName ?? item.attribution ?? "author"}`}
+                      >
+                        <Ionicons name="volume-mute-outline" size={12} color={colors.textMuted} />
+                        <Text style={styles.peerTubeReportText}>Mute</Text>
+                      </Pressable>
+                      <Pressable
+                        onPress={() => hidePeerTubeItem(item)}
+                        style={styles.peerTubeReport}
+                        hitSlop={6}
+                        accessibilityRole="button"
+                        accessibilityLabel="Hide this PeerTube video"
+                      >
+                        <Ionicons name="eye-off-outline" size={12} color={colors.textMuted} />
+                        <Text style={styles.peerTubeReportText}>Hide</Text>
+                      </Pressable>
                       {item.watchUrl ? (
                         <Pressable
                           onPress={() => openPeerTubeSource(item)}
@@ -815,7 +1001,7 @@ export function HomeScreen({
       {normalizedQuery && !feedEntries.length ? (
         <View style={styles.emptyFeed}><Ionicons name="search-outline" size={25} color={colors.violetLight} /><Text style={styles.emptyFeedTitle}>No matches yet</Text><Text style={styles.emptyFeedCopy}>Try another post caption or creator name.</Text></View>
       ) : null}
-      {feedFilter === "topics" && (basePosts.length > 0 || blueskyItems.length > 0) && !displayPosts.length && !displayBluesky.length && !normalizedQuery ? (
+      {feedFilter === "topics" && (basePosts.length > 0 || visibleBlueskyItems.length > 0) && !displayPosts.length && !displayBluesky.length && !normalizedQuery ? (
         <View style={styles.emptyFeed}><Ionicons name="pricetags-outline" size={25} color={colors.violetLight} /><Text style={styles.emptyFeedTitle}>No topic posts yet</Text><Text style={styles.emptyFeedCopy}>Add a #topic to your next post and it will show up here.</Text></View>
       ) : null}
       {authenticated && !displayPosts.length && !displayBluesky.length && !normalizedQuery && feedFilter !== "topics" ? (
@@ -949,9 +1135,14 @@ const styles = StyleSheet.create({
   peerTubeEngagement: { flexDirection: "row", alignItems: "center", gap: 14, borderTopWidth: 1, borderColor: colors.border, paddingTop: 7 },
   peerTubeEngageButton: { flexDirection: "row", alignItems: "center", gap: 4, paddingVertical: 2 },
   peerTubeEngageText: { color: colors.textMuted, fontSize: 10, fontWeight: "600" },
-  peerTubeActionRow: { flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 8 },
+  peerTubeActionRow: { flexDirection: "row", alignItems: "center", flexWrap: "wrap", gap: 6 },
   peerTubeReport: { flexDirection: "row", alignItems: "center", gap: 4, paddingVertical: 3, paddingHorizontal: 6, borderRadius: 8, backgroundColor: "rgba(255,255,255,0.04)" },
   peerTubeReportText: { color: colors.textMuted, fontSize: 9, fontWeight: "700" },
   peerTubeSource: { flexDirection: "row", alignItems: "center", gap: 3, paddingVertical: 3, paddingHorizontal: 4 },
-  peerTubeSourceText: { color: colors.textQuiet, fontSize: 8.5, fontWeight: "700" }
+  peerTubeSourceText: { color: colors.textQuiet, fontSize: 8.5, fontWeight: "700" },
+  postHygieneRow: { flexDirection: "row", alignItems: "center", justifyContent: "flex-end", flexWrap: "wrap", gap: 6, marginTop: 8 },
+  postHygieneButton: { flexDirection: "row", alignItems: "center", gap: 4, paddingVertical: 4, paddingHorizontal: 7, borderRadius: 8, backgroundColor: "rgba(255,255,255,0.04)" },
+  postHygieneText: { color: colors.textMuted, fontSize: 9, fontWeight: "700" },
+  saverPlaceholder: { alignItems: "center", justifyContent: "center", gap: 6, backgroundColor: "rgba(18,11,32,0.9)", borderWidth: 1, borderColor: colors.border, marginTop: 4 },
+  saverPlaceholderText: { color: colors.textMuted, fontSize: 9.5, fontWeight: "700" }
 });

@@ -1,4 +1,4 @@
-import { memo, useMemo } from "react";
+import { memo, useMemo, useState } from "react";
 import { Image, Linking, Pressable, StyleSheet, Text, View } from "react-native";
 import { Ionicons } from "@expo/vector-icons";
 import { GlassSurface } from "../components/Primitives";
@@ -41,10 +41,13 @@ export const BlueskyPostCard = memo(function BlueskyPostCard({
   reporting,
   interaction,
   busy,
+  dataSaver = false,
   onToggleLike,
   onToggleSave,
   onOpenComments,
-  onReport
+  onReport,
+  onMuteAuthor,
+  onHide
 }: {
   item: BlueskyFeedItem;
   index: number;
@@ -52,11 +55,16 @@ export const BlueskyPostCard = memo(function BlueskyPostCard({
   reporting: boolean;
   interaction?: BlueskyCardInteraction;
   busy?: boolean;
+  /** Data-Saver Media: hold back remote images until the viewer taps to load them. */
+  dataSaver?: boolean;
   onToggleLike: (item: BlueskyFeedItem) => void;
   onToggleSave: (item: BlueskyFeedItem) => void;
   onOpenComments: (item: BlueskyFeedItem) => void;
   onReport: (item: BlueskyFeedItem) => void;
+  onMuteAuthor: (item: BlueskyFeedItem) => void;
+  onHide: (item: BlueskyFeedItem) => void;
 }) {
+  const [mediaRevealed, setMediaRevealed] = useState(false);
   const time = useMemo(() => relativeTime(item.createdAt), [item.createdAt]);
   const avatarColors = index % 2 === 0
     ? ["#0284C7", "#1D4ED8"] as const
@@ -69,15 +77,17 @@ export const BlueskyPostCard = memo(function BlueskyPostCard({
   const bookmarked = interaction?.bookmarkedByMe ?? false;
   const totalLikes = item.likes + vyzuLikes;
   const totalComments = item.replies + (interaction?.vyzuCommentsCount ?? 0);
+  const holdImages = dataSaver && !mediaRevealed;
+  const showAvatar = Boolean(item.author.avatarUrl) && !dataSaver;
 
   return (
     <View style={styles.cardWrap}>
       <GlassSurface intensity={16} style={styles.postCard}>
         <View style={styles.postHeader}>
           <View style={[styles.avatar, { backgroundColor: avatarColors[0] }]}>
-            {item.author.avatarUrl ? (
+            {showAvatar ? (
               <Image
-                source={{ uri: item.author.avatarUrl }}
+                source={{ uri: item.author.avatarUrl ?? undefined }}
                 style={styles.avatarImage}
                 accessibilityLabel={`${item.author.displayName} avatar`}
               />
@@ -115,7 +125,17 @@ export const BlueskyPostCard = memo(function BlueskyPostCard({
           {item.text ? (
             <Text style={[styles.postText, { fontSize, lineHeight: Math.round(fontSize * 1.5) }]}>{item.text}</Text>
           ) : null}
-          {images.length > 0 ? (
+          {images.length > 0 && holdImages ? (
+            <Pressable
+              onPress={() => setMediaRevealed(true)}
+              accessibilityRole="button"
+              accessibilityLabel={`Data-Saver paused ${images.length === 1 ? "an image" : `${images.length} images`}. Tap to load.`}
+              style={[styles.imageSaver, images.length === 1 ? styles.imageSingle : styles.imageTile]}
+            >
+              <Ionicons name="cloud-offline-outline" size={18} color={colors.textMuted} />
+              <Text style={styles.imageSaverText}>Data-Saver · tap to load {images.length === 1 ? "image" : `${images.length} images`}</Text>
+            </Pressable>
+          ) : images.length > 0 ? (
             <View style={[styles.imageGrid, images.length === 1 && styles.imageGridSingle]}>
               {images.map((image, imageIndex) => (
                 <Image
@@ -169,6 +189,8 @@ export const BlueskyPostCard = memo(function BlueskyPostCard({
           >
             <Ionicons name={bookmarked ? "bookmark" : "bookmark-outline"} size={14} color={bookmarked ? colors.violetLight : colors.textMuted} />
           </Pressable>
+        </View>
+        <View style={styles.hygieneRow}>
           <Pressable
             onPress={() => onReport(item)}
             disabled={reporting}
@@ -179,6 +201,26 @@ export const BlueskyPostCard = memo(function BlueskyPostCard({
           >
             <Ionicons name="flag-outline" size={12} color={colors.textMuted} />
             <Text style={styles.reportText}>{reporting ? "Reporting…" : "Report"}</Text>
+          </Pressable>
+          <Pressable
+            onPress={() => onMuteAuthor(item)}
+            style={styles.hygieneButton}
+            hitSlop={6}
+            accessibilityRole="button"
+            accessibilityLabel={`Mute author @${handleLabel}`}
+          >
+            <Ionicons name="volume-mute-outline" size={12} color={colors.textMuted} />
+            <Text style={styles.reportText}>Mute author</Text>
+          </Pressable>
+          <Pressable
+            onPress={() => onHide(item)}
+            style={styles.hygieneButton}
+            hitSlop={6}
+            accessibilityRole="button"
+            accessibilityLabel="Hide this Bluesky post"
+          >
+            <Ionicons name="eye-off-outline" size={12} color={colors.textMuted} />
+            <Text style={styles.reportText}>Hide</Text>
           </Pressable>
         </View>
         {vyzuLikes > 0 ? (
@@ -245,16 +287,42 @@ const styles = StyleSheet.create({
   engagementItem: { flexDirection: "row", alignItems: "center", gap: 4 },
   engagementButton: { flexDirection: "row", alignItems: "center", gap: 4, paddingVertical: 2 },
   engagementText: { color: colors.textMuted, fontSize: 10, fontWeight: "600" },
-  reportButton: {
+  hygieneRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "flex-end",
+    flexWrap: "wrap",
+    gap: 6,
+    marginTop: 8
+  },
+  hygieneButton: {
     flexDirection: "row",
     alignItems: "center",
     gap: 4,
-    marginLeft: "auto",
     paddingVertical: 4,
     paddingHorizontal: 7,
     borderRadius: 8,
     backgroundColor: "rgba(255,255,255,0.04)"
   },
+  reportButton: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 4,
+    paddingVertical: 4,
+    paddingHorizontal: 7,
+    borderRadius: 8,
+    backgroundColor: "rgba(255,255,255,0.04)"
+  },
+  imageSaver: {
+    alignItems: "center",
+    justifyContent: "center",
+    gap: 6,
+    backgroundColor: "rgba(18,11,32,0.9)",
+    borderWidth: 1,
+    borderColor: colors.border,
+    paddingHorizontal: 12
+  },
+  imageSaverText: { color: colors.textMuted, fontSize: 9.5, fontWeight: "700", textAlign: "center" },
   reportText: { color: colors.textMuted, fontSize: 9, fontWeight: "700" },
   vyzuNote: { color: colors.textQuiet, fontSize: 8.5, marginTop: 6 }
 });

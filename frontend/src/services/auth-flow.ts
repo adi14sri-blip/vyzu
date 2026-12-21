@@ -50,6 +50,54 @@ export function validateSignupInput(input: {
   return null;
 }
 
+export const PN_OTP_RESEND_SECONDS = 60;
+export const PN_OTP_GENERIC_MESSAGE = "If that Permanent Number is registered, a verification code has been sent to its email.";
+export const PN_VERIFICATION_GENERIC_ERROR = "Invalid Permanent Number or verification code.";
+
+const PN_PATTERN = /^(?:pn-)?0*([1-9]\d{0,9})$/i;
+const PN_OTP_PATTERN = /^\d{6,8}$/;
+
+/**
+ * Normalizes what a person typed into the PN field (`PN-23`, `pn-23`, `23`)
+ * to the canonical API value `PN-23`. Returns `null` for invalid input.
+ */
+export function normalizePermanentNumberInput(raw: string): string | null {
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  const match = PN_PATTERN.exec(trimmed);
+  if (!match?.[1]) return null;
+  const value = Number(match[1]);
+  if (!Number.isSafeInteger(value) || value <= 0) return null;
+  return `PN-${value}`;
+}
+
+/** Keeps only digits while typing a verification code, capped at 8 digits. */
+export function sanitizePnOtpInput(raw: string): string {
+  return raw.replace(/\D+/g, "").slice(0, 8);
+}
+
+export function isValidPnOtpInput(raw: string): boolean {
+  return PN_OTP_PATTERN.test(raw.trim());
+}
+
+/**
+ * PN sign-in errors are deliberately uniform. Any 401 is the server's generic
+ * "Invalid Permanent Number or verification code." message, and request-step
+ * failures stay behind the same neutral copy so PN existence never leaks.
+ */
+export function getPnAuthErrorMessage(reason: unknown, step: "request" | "verify"): string {
+  const status = reason && typeof reason === "object" && "status" in reason
+    ? Number((reason as { status?: unknown }).status)
+    : undefined;
+  if (status === 429) return "Too many attempts. Wait a few minutes, then try again.";
+  if (status === 503) return "Permanent Number sign-in is temporarily unavailable. Try again shortly.";
+  if (step === "request") {
+    if (status === 400) return "Enter a valid Permanent Number, for example PN-23.";
+    return "If that Permanent Number is registered, a verification code has been sent to its email.";
+  }
+  return PN_VERIFICATION_GENERIC_ERROR;
+}
+
 /**
  * Maps API/auth failures for the password flow to actionable copy. Vyzu's
  * backend is the source of truth for password sign-in, and a 401 means the

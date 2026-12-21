@@ -23,6 +23,10 @@ export interface Preferences {
   reelDayKey: string;
   reelDayIds: string[];
   reelDayCount: number;
+  /** Defers heavy images/embeds until tapped; also pauses ambient motion. */
+  dataSaver: boolean;
+  /** Cursor-reactive ambient canvas on desktop web. */
+  ambientMotion: boolean;
 }
 
 export const DEFAULT_PREFERENCES: Preferences = {
@@ -38,7 +42,9 @@ export const DEFAULT_PREFERENCES: Preferences = {
   localModelUrl: "",
   reelDayKey: "",
   reelDayIds: [],
-  reelDayCount: 0
+  reelDayCount: 0,
+  dataSaver: false,
+  ambientMotion: true
 };
 
 const STORAGE_KEY = "vyzu.preferences.v1";
@@ -82,7 +88,9 @@ function sanitize(raw: unknown): Preferences {
     localModelUrl: typeof input.localModelUrl === "string" ? input.localModelUrl.trim().slice(0, 300) : "",
     reelDayKey: typeof input.reelDayKey === "string" ? input.reelDayKey : "",
     reelDayIds: Array.isArray(input.reelDayIds) ? input.reelDayIds.filter((id): id is string => typeof id === "string").slice(0, 500) : [],
-    reelDayCount: typeof input.reelDayCount === "number" && Number.isFinite(input.reelDayCount) ? Math.max(0, Math.round(input.reelDayCount)) : 0
+    reelDayCount: typeof input.reelDayCount === "number" && Number.isFinite(input.reelDayCount) ? Math.max(0, Math.round(input.reelDayCount)) : 0,
+    dataSaver: typeof input.dataSaver === "boolean" ? input.dataSaver : DEFAULT_PREFERENCES.dataSaver,
+    ambientMotion: typeof input.ambientMotion === "boolean" ? input.ambientMotion : DEFAULT_PREFERENCES.ambientMotion
   };
 }
 

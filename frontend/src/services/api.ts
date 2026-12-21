@@ -3,6 +3,12 @@ import * as SecureStore from "expo-secure-store";
 import { Platform } from "react-native";
 import "./vault-native";
 import {
+  FEED_HYGIENE_STORAGE_KEYS,
+  EMPTY_FEED_HYGIENE,
+  sanitizeFeedHygiene,
+  type FeedHygieneState
+} from "./feed-hygiene";
+import {
   appendMirroredMessage,
   mirrorBookmarks,
   mirrorConversations,
@@ -570,6 +576,42 @@ export async function rememberReportedBlueskyId(id: string): Promise<void> {
   }
 }
 
+/**
+ * Device-local muted authors + hidden cards for all feeds. These are plain UI
+ * preferences (no account data is sent to the server for muting/hiding).
+ */
+export async function getFeedHygiene(): Promise<FeedHygieneState> {
+  try {
+    const [mutedRaw, hiddenRaw] = await Promise.all([
+      AsyncStorage.getItem(FEED_HYGIENE_STORAGE_KEYS.mutedAuthors),
+      AsyncStorage.getItem(FEED_HYGIENE_STORAGE_KEYS.hiddenItems)
+    ]);
+    const parse = (raw: string | null): unknown => {
+      if (!raw) return [];
+      try {
+        return JSON.parse(raw) as unknown;
+      } catch {
+        return [];
+      }
+    };
+    return sanitizeFeedHygiene({ mutedAuthors: parse(mutedRaw), hiddenItems: parse(hiddenRaw) });
+  } catch {
+    return { ...EMPTY_FEED_HYGIENE };
+  }
+}
+
+export async function saveFeedHygiene(state: FeedHygieneState): Promise<void> {
+  const safe = sanitizeFeedHygiene(state);
+  try {
+    await Promise.all([
+      AsyncStorage.setItem(FEED_HYGIENE_STORAGE_KEYS.mutedAuthors, JSON.stringify(safe.mutedAuthors)),
+      AsyncStorage.setItem(FEED_HYGIENE_STORAGE_KEYS.hiddenItems, JSON.stringify(safe.hiddenItems))
+    ]);
+  } catch {
+    // In-memory state still applies for this session.
+  }
+}
+
 export async function fetchReelComments(postId: string) {
   return request<{ items: ReelComment[] }>(`/reels/${encodeURIComponent(postId)}/comments`);
 }
@@ -794,6 +836,45 @@ export async function signInWithSupabaseSession(input: { accessToken: string; na
   }, false);
   await safelyMirror(() => mirrorProfile(result.user));
   return result;
+}
+
+export interface PnRequestOtpResult {
+  ok: true;
+  message: string;
+}
+
+/**
+ * Step 1 of Permanent Number sign-in. The server always returns the same
+ * generic message for any well-formed PN, so the UI never learns whether the
+ * PN exists or which email (if any) received the code.
+ */
+export async function requestPnOtp(pn: string) {
+  return request<PnRequestOtpResult>("/auth/pn/request-otp", {
+    method: "POST",
+    body: JSON.stringify({ pn })
+  }, false);
+}
+
+/**
+ * Step 2 of Permanent Number sign-in. Only the server-verified Supabase Email
+ * OTP can complete this call; the code itself is sent to the API and never
+ * stored in the vault. The standard profile is mirrored with safe metadata.
+ */
+export async function verifyPnOtp(input: { pn: string; token: string }) {
+  const result = await request<AuthResult>("/auth/pn/verify-otp", {
+    method: "POST",
+    body: JSON.stringify({ pn: input.pn, token: input.token })
+  }, false);
+  await safelyMirror(() => mirrorProfile(result.user));
+  return result;
+}
+
+/** Reports a native Vyzu post for moderation. */
+export async function reportPost(input: { postId: string; reason?: string }) {
+  return request<{ reported: boolean }>("/feed/posts/report", {
+    method: "POST",
+    body: JSON.stringify(input)
+  });
 }
 
 export async function fetchFeed() {
