@@ -31,6 +31,7 @@ import Animated, {
 import { io, type Socket } from "socket.io-client";
 import { AppButton, Avatar, GlassSurface, Pill } from "../components/Primitives";
 import { AgeVerifierModal } from "./AgeVerifierModal";
+import { FeedModeToggle, MoodFilterBar, TasteReasonChip } from "./FeedControls";
 import { LiveRoomsSheet } from "./LiveRoomsSheet";
 import { ReelCommentsSheet, paletteFor } from "./ReelCommentsSheet";
 import { PeerTubePlayer } from "./PeerTubePlayer";
@@ -47,6 +48,7 @@ import {
   fetchReels,
   followUser,
   getApiOrigin,
+  getFeedHygiene,
   getGuestReelId,
   getReportedPeerTubeIds,
   getStoredAccessToken,
@@ -55,6 +57,7 @@ import {
   removeReaction,
   rememberReportedPeerTubeId,
   reportPeerTubeVideo,
+  saveFeedHygiene,
   saveReel,
   unbookmarkExternalItem,
   unfollowUser,
@@ -67,7 +70,34 @@ import {
   type ReelItem,
   type UserProfile
 } from "../services/api";
-import { usePreferences } from "../services/preferences";
+import {
+  EMPTY_FEED_HYGIENE,
+  filterFeedHygiene,
+  peerTubeAuthorKey,
+  peerTubeItemKey,
+  withHiddenItem,
+  vyzuAuthorKey,
+  vyzuItemKey,
+  type FeedHygieneState
+} from "../services/feed-hygiene";
+import { readActiveVault, subscribeVault, type VaultSnapshot } from "../services/local-vault";
+import { usePreferences, type FeedMode } from "../services/preferences";
+import {
+  emptyTasteState,
+  rankTasteItems,
+  type MoodTopic,
+  type TasteItem,
+  type TasteSignal,
+  type TasteState
+} from "../services/taste-engine";
+import {
+  forgetSavedPointer,
+  recordTasteSignal,
+  rememberSavedReel,
+  rememberWatchedReel,
+  tasteItemFromReel,
+  undoTasteSignal
+} from "../services/taste-store";
 import { colors } from "../theme/tokens";
 import {
   webSnapContainerStyle,
@@ -98,7 +128,9 @@ export function ReelsScreen({
   onCreateReel,
   onReelsCountChange,
   onOpenSettings,
-  onUserUpdate
+  onUserUpdate,
+  focusReelId = null,
+  onFocusHandled
 }: {
   onNotice: (message: string) => void;
   authenticated: boolean;
@@ -108,6 +140,9 @@ export function ReelsScreen({
   onReelsCountChange: (count: number) => void;
   onOpenSettings: () => void;
   onUserUpdate?: (user: UserProfile) => void;
+  /** Re-open a local Watched/Saved native reel pointer from Search Vyzu. */
+  focusReelId?: string | null;
+  onFocusHandled?: () => void;
 }) {
   const { prefs, update, recordReelView: recordLocalReelView } = usePreferences();
   const [reels, setReels] = useState<ReelItem[]>([]);
@@ -148,6 +183,17 @@ export function ReelsScreen({
   const [externalCommentsTarget, setExternalCommentsTarget] = useState<ReelItem | null>(null);
   const [reportingId, setReportingId] = useState<string | null>(null);
   const [webStageHeight, setWebStageHeight] = useState(0);
+  // Private on-device taste + cached vault snapshot (never uploaded).
+  const feedMode: FeedMode = prefs.feedMode;
+  const setFeedMode = useCallback((mode: FeedMode) => update({ feedMode: mode }), [update]);
+  const [mood, setMood] = useState<MoodTopic>("all");
+  const [taste, setTaste] = useState<TasteState>(() => emptyTasteState());
+  const [hygiene, setHygiene] = useState<FeedHygieneState>(EMPTY_FEED_HYGIENE);
+  const hygieneRef = useRef<FeedHygieneState>(EMPTY_FEED_HYGIENE);
+  const openedReelsRef = useRef<Set<string>>(new Set());
+  const skippedReelsRef = useRef<Set<string>>(new Set());
+  const reelShownAtRef = useRef(Date.now());
+  const lastOrderedKeyRef = useRef("");
 
   const applyPeerInteraction = useCallback((summary: ExternalInteractionSummary) => {
     peerInteractionsRef.current = { ...peerInteractionsRef.current, [summary.externalId]: summary };
@@ -168,7 +214,93 @@ export function ReelsScreen({
   const typingEmitRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const localTypingReelRef = useRef<string | null>(null);
   const { height } = useWindowDimensions();
-  const reel = reels[index] ?? null;
+
+  const signalTaste = useCallback((signal: TasteSignal, item: TasteItem) => {
+    void recordTasteSignal(signal, item).catch(() => undefined);
+  }, []);
+
+  // Private taste state lives only in the encrypted local vault.
+  useEffect(() => {
+    let active = true;
+    const applySnapshot = (snapshot: VaultSnapshot | null) => {
+      if (!active || !snapshot) return;
+      setTaste(snapshot.taste);
+    };
+    void readActiveVault().then(applySnapshot).catch(() => undefined);
+    const unsubscribe = subscribeVault((event) => applySnapshot(event.snapshot));
+    return () => {
+      active = false;
+      unsubscribe();
+    };
+  }, []);
+
+  // Device-local muted authors + hidden cards, shared with Home.
+  useEffect(() => {
+    let active = true;
+    void getFeedHygiene().then((loaded) => {
+      if (!active) return;
+      hygieneRef.current = loaded;
+      setHygiene(loaded);
+    });
+    return () => { active = false; };
+  }, []);
+
+  const updateHygiene = useCallback((mutator: (current: FeedHygieneState) => FeedHygieneState) => {
+    setHygiene((current) => {
+      const next = mutator(current);
+      if (next === current) return current;
+      hygieneRef.current = next;
+      void saveFeedHygiene(next);
+      return next;
+    });
+  }, []);
+
+  // Open/Play +2 (deduped per session) and a tiny encrypted Watched pointer.
+  const noteReelOpen = useCallback((target: ReelItem) => {
+    if (openedReelsRef.current.has(target.id)) return;
+    openedReelsRef.current.add(target.id);
+    signalTaste("open", tasteItemFromReel(target));
+    void rememberWatchedReel(target).catch(() => undefined);
+  }, [signalTaste]);
+
+  // Quick skip -4: swiping away before a reel has had a chance to be watched.
+  const noteSkipIfQuick = useCallback(() => {
+    const currentId = activeReelIdRef.current;
+    if (!currentId || skippedReelsRef.current.has(currentId)) return;
+    if (Date.now() - reelShownAtRef.current >= 2500) return;
+    const target = reels.find((item) => item.id === currentId);
+    if (!target) return;
+    skippedReelsRef.current.add(currentId);
+    signalTaste("skip", tasteItemFromReel(target));
+  }, [reels, signalTaste]);
+
+  // Zero-storage lifecycle + on-device ranking: muted/hidden cards, strict
+  // safety (zero-NSFW + AgeTier) and mood always apply first. "For You" then
+  // re-ranks with 70% taste + 30% fresh discovery; "Latest" keeps feed order.
+  const viewerTier = user?.ageTier ?? null;
+  const rankedReels = useMemo(() => {
+    const visible = filterFeedHygiene(reels, hygiene, (item) => ({
+      authorKeys: [
+        item.source === "peertube"
+          ? peerTubeAuthorKey(item.instance, item.channel?.name ?? item.channel?.displayName ?? item.author?.username)
+          : vyzuAuthorKey(item.author.id, item.author.username)
+      ],
+      itemKeys: [
+        item.source === "peertube" ? peerTubeItemKey(item.externalId, item.id) : vyzuItemKey(item.id)
+      ]
+    }));
+    return rankTasteItems(
+      visible.map((item) => ({ ...tasteItemFromReel(item), reel: item })),
+      taste,
+      { mode: feedMode, mood, viewerTier }
+    );
+  }, [reels, hygiene, taste, feedMode, mood, viewerTier]);
+  const orderedReels = useMemo(() => rankedReels.map((entry) => entry.item.reel), [rankedReels]);
+  const orderedIdsKey = useMemo(() => orderedReels.map((item) => item.id).join("|"), [orderedReels]);
+  const reel = orderedReels[index] ?? null;
+  const currentReason = feedMode === "forYou" && reel
+    ? rankedReels.find((entry) => entry.item.reel.id === reel.id)?.score.reason ?? null
+    : null;
   const peerReelSummary = reel?.source === "peertube" ? peerInteractions[reel.id] : undefined;
   const reelLiked = reel ? (reel.source === "peertube" ? peerReelSummary?.likedByMe ?? false : reel.liked) : false;
   const reelSaved = reel ? (reel.source === "peertube" ? peerReelSummary?.bookmarkedByMe ?? false : reel.saved) : false;
@@ -184,15 +316,15 @@ export function ReelsScreen({
   }, [webStageHeight]);
 
   const handleWebReelScroll = useCallback((event: NativeSyntheticEvent<NativeScrollEvent>) => {
-    if (Platform.OS !== "web" || webStageHeight <= 0 || reels.length === 0) return;
+    if (Platform.OS !== "web" || webStageHeight <= 0 || orderedReels.length === 0) return;
     const offset = event.nativeEvent.contentOffset.y;
-    const nextIndex = Math.max(0, Math.min(reels.length - 1, Math.round(offset / webStageHeight)));
+    const nextIndex = Math.max(0, Math.min(orderedReels.length - 1, Math.round(offset / webStageHeight)));
     setIndex((current) => (current === nextIndex ? current : nextIndex));
-  }, [reels.length, webStageHeight]);
+  }, [orderedReels.length, webStageHeight]);
 
   // Measure the actual web stage after Reels finish loading (View onLayout can
   // be skipped on some web/Safari update paths, so observe the DOM node too).
-  const hasWebReels = Platform.OS === "web" && reels.length > 0;
+  const hasWebReels = Platform.OS === "web" && orderedReels.length > 0;
   useEffect(() => {
     if (!hasWebReels) return;
     const node = webStageRef.current as unknown as HTMLElement | null;
@@ -262,6 +394,7 @@ export function ReelsScreen({
     setLoading(true);
     setError("");
     setIndex(0);
+    activeReelIdRef.current = null;
     setGuestBlocked(false);
     const load = async () => {
       if (authenticated) {
@@ -347,15 +480,53 @@ export function ReelsScreen({
     return () => { active = false; };
   }, [authenticated, peerIdKey]);
 
+  // Keep the reel the viewer is currently watching anchored when an on-device
+  // re-rank (mode/mood/like/not-interested) reorders or filters the list.
   useEffect(() => {
-    if (reels.length > 0 && index >= reels.length) {
-      setIndex(0);
-      if (Platform.OS === "web") reelScrollRef.current?.scrollTo({ y: 0, animated: false });
+    const orderChanged = lastOrderedKeyRef.current !== orderedIdsKey;
+    lastOrderedKeyRef.current = orderedIdsKey;
+    if (!orderChanged) return;
+    if (orderedReels.length === 0) {
+      if (index !== 0) setIndex(0);
+      return;
     }
-  }, [index, reels.length]);
+    const activeId = activeReelIdRef.current;
+    const foundIndex = activeId ? orderedReels.findIndex((item) => item.id === activeId) : -1;
+    const target = foundIndex >= 0 ? foundIndex : Math.min(index, orderedReels.length - 1);
+    if (target !== index) {
+      setIndex(target);
+      if (Platform.OS === "web") reelScrollRef.current?.scrollTo({ y: target * stageHeight, animated: false });
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [orderedIdsKey, index, stageHeight]);
+
+  // Re-open a native/Pixelfed reel from a local Watched pointer (Search Vyzu).
+  useEffect(() => {
+    if (!focusReelId || !loaded) return;
+    const found = orderedReels.findIndex((item) => item.id === focusReelId);
+    if (found >= 0) {
+      setIndex(found);
+      if (Platform.OS === "web") reelScrollRef.current?.scrollTo({ y: found * stageHeight, animated: false });
+      onFocusHandled?.();
+      return;
+    }
+    if (reels.some((item) => item.id === focusReelId)) {
+      if (mood !== "all") {
+        setMood("all");
+        return;
+      }
+      if (feedMode !== "forYou") {
+        setFeedMode("forYou");
+        return;
+      }
+    }
+    onNotice("That reel isn’t in the live feed right now. It stays in your local Watched & Saved pointers.");
+    onFocusHandled?.();
+  }, [feedMode, focusReelId, loaded, mood, onFocusHandled, onNotice, orderedReels, reels, setFeedMode, stageHeight]);
 
   useEffect(() => {
     activeReelIdRef.current = reel?.id ?? null;
+    reelShownAtRef.current = Date.now();
     // Moving to another Reel (or overlays closing) must never leave an old
     // PeerTube iframe alive in the background: clear the active embed first.
     setPlayingPeerId(null);
@@ -436,6 +607,8 @@ export function ReelsScreen({
     const timer = setTimeout(() => {
       if (viewedRef.current.has(postId)) return;
       viewedRef.current.add(postId);
+      // Watched for 1.2s: +2 "open" taste signal + tiny Watched pointer (local only).
+      noteReelOpen(reel);
       if (authenticated) {
         recordReelView(postId)
           .then(({ views }) => {
@@ -459,7 +632,7 @@ export function ReelsScreen({
         });
     }, 1200);
     return () => clearTimeout(timer);
-  }, [reel?.id, authenticated]);
+  }, [reel?.id, authenticated, noteReelOpen]);
 
   const todayKey = new Date().toISOString().slice(0, 10);
   const todayIds = prefs.reelDayKey === todayKey ? prefs.reelDayIds : [];
@@ -470,8 +643,8 @@ export function ReelsScreen({
     if (reel.source === "peertube" && playingPeerId === reel.id) return;
     if (!authenticated && guestQuota?.requiresSignIn) return;
     const timer = setInterval(() => {
-      const target = reels.length ? (index + 1) % reels.length : 0;
-      const nextReel = reels[target];
+      const target = orderedReels.length ? (index + 1) % orderedReels.length : 0;
+      const nextReel = orderedReels[target];
       if (authenticated && nextReel && todayIds.length >= prefs.reelsDailyLimit && !todayIds.includes(nextReel.id)) {
         setShowLimitGate(true);
         return;
@@ -480,7 +653,7 @@ export function ReelsScreen({
       scrollReelsTo(target);
     }, 15_000);
     return () => clearInterval(timer);
-  }, [autoScroll, paused, clearMode, liveVisible, commentsPost, chatOpen, reels, index, reel, authenticated, guestQuota?.requiresSignIn, todayIds, prefs.reelsDailyLimit, scrollReelsTo, playingPeerId]);
+  }, [autoScroll, paused, clearMode, liveVisible, commentsPost, chatOpen, orderedReels, index, reel, authenticated, guestQuota?.requiresSignIn, todayIds, prefs.reelsDailyLimit, scrollReelsTo, playingPeerId]);
 
   const popHeart = () => {
     heartScale.value = withSequence(
@@ -511,9 +684,15 @@ export function ReelsScreen({
         likedByMe: nextLiked,
         vyzuLikesCount: Math.max(0, base.vyzuLikesCount + (nextLiked ? 1 : -1))
       });
+      const tasteItem = tasteItemFromReel(target);
       const request = nextLiked ? likeExternalItem("peertube", target.id) : unlikeExternalItem("peertube", target.id);
       void request
-        .then((result) => applyPeerInteraction({ ...base, likedByMe: result.likedByMe, vyzuLikesCount: result.vyzuLikesCount }))
+        .then((result) => {
+          applyPeerInteraction({ ...base, likedByMe: result.likedByMe, vyzuLikesCount: result.vyzuLikesCount });
+          // Like +3 (or balance it back on un-like); never leaves this device.
+          if (result.likedByMe) signalTaste("like", tasteItem);
+          else void undoTasteSignal("like", tasteItem).catch(() => undefined);
+        })
         .catch((cause: unknown) => {
           applyPeerInteraction(base);
           onNotice(cause instanceof Error ? cause.message : "Could not update your like.");
@@ -521,22 +700,27 @@ export function ReelsScreen({
       return;
     }
     const nextLiked = !target.liked;
+    const tasteItem = tasteItemFromReel(target);
     const apply = (liked: boolean) => setReels((current) => current.map((item) => item.id === target.id
       ? { ...item, liked, likes: Math.max(0, item.likes + (liked ? 1 : -1)) }
       : item));
     apply(nextLiked);
     if (nextLiked) {
-      void updateReaction(target.id, "LIKE").catch((cause: unknown) => {
-        apply(target.liked);
-        onNotice(cause instanceof Error ? cause.message : "Could not like this reel.");
-      });
+      void updateReaction(target.id, "LIKE")
+        .then(() => signalTaste("like", tasteItem))
+        .catch((cause: unknown) => {
+          apply(target.liked);
+          onNotice(cause instanceof Error ? cause.message : "Could not like this reel.");
+        });
     } else {
-      void removeReaction(target.id).catch((cause: unknown) => {
-        apply(target.liked);
-        onNotice(cause instanceof Error ? cause.message : "Could not remove your like.");
-      });
+      void removeReaction(target.id)
+        .then(() => { void undoTasteSignal("like", tasteItem).catch(() => undefined); })
+        .catch((cause: unknown) => {
+          apply(target.liked);
+          onNotice(cause instanceof Error ? cause.message : "Could not remove your like.");
+        });
     }
-  }, [applyPeerInteraction, authenticated, onNotice, onSignIn]);
+  }, [applyPeerInteraction, authenticated, onNotice, onSignIn, signalTaste]);
 
   const doubleTapLike = useCallback(() => {
     popHeart();
@@ -571,6 +755,18 @@ export function ReelsScreen({
     });
   }, [authenticated, onNotice, onSignIn]);
 
+  // Save/Bookmark +2 + tiny Saved pointer; un-save balances both locally.
+  const noteReelSaved = useCallback((target: ReelItem, saved: boolean) => {
+    const tasteItem = tasteItemFromReel(target);
+    if (saved) {
+      signalTaste("save", tasteItem);
+      void rememberSavedReel(target).catch(() => undefined);
+    } else {
+      void undoTasteSignal("save", tasteItem).catch(() => undefined);
+      void forgetSavedPointer(target.id).catch(() => undefined);
+    }
+  }, [signalTaste]);
+
   const toggleSave = useCallback((target: ReelItem) => {
     if (!authenticated) {
       onSignIn();
@@ -596,7 +792,10 @@ export function ReelsScreen({
           })
         : unbookmarkExternalItem("peertube", target.id);
       void request
-        .then((result) => applyPeerInteraction({ ...base, bookmarkedByMe: result.bookmarkedByMe }))
+        .then((result) => {
+          applyPeerInteraction({ ...base, bookmarkedByMe: result.bookmarkedByMe });
+          noteReelSaved(target, result.bookmarkedByMe);
+        })
         .catch((cause: unknown) => {
           applyPeerInteraction(base);
           onNotice(cause instanceof Error ? cause.message : "Could not update your bookmark.");
@@ -607,11 +806,13 @@ export function ReelsScreen({
     const apply = (saved: boolean) => setReels((current) => current.map((item) => item.id === target.id ? { ...item, saved } : item));
     apply(next);
     const request = next ? saveReel(target.id) : unsaveReel(target.id);
-    void request.catch((cause: unknown) => {
-      apply(target.saved);
-      onNotice(cause instanceof Error ? cause.message : "Could not save this reel.");
-    });
-  }, [applyPeerInteraction, authenticated, onNotice, onSignIn]);
+    void request
+      .then(() => noteReelSaved(target, next))
+      .catch((cause: unknown) => {
+        apply(target.saved);
+        onNotice(cause instanceof Error ? cause.message : "Could not save this reel.");
+      });
+  }, [applyPeerInteraction, authenticated, noteReelSaved, onNotice, onSignIn]);
 
   const shareReel = useCallback(async (target: ReelItem) => {
     const link = target.shareUrl ?? "";
@@ -692,7 +893,9 @@ export function ReelsScreen({
       return;
     }
     setPlayingPeerId(target.id);
-  }, [authenticated, user]);
+    // Play/Open +2 and a tiny encrypted Watched pointer (local only).
+    noteReelOpen(target);
+  }, [authenticated, noteReelOpen, user]);
 
   const openPeerTubeSource = useCallback((target: ReelItem) => {
     if (target.watchUrl) {
@@ -708,6 +911,8 @@ export function ReelsScreen({
     setPlayingPeerId((current) => (current === target.id ? null : current));
     setReels((current) => current.filter((item) => item.id !== target.id));
     await rememberReportedPeerTubeId(target.id);
+    // Report -10 and permanently hides this item locally (taste.hiddenItems).
+    signalTaste("report", tasteItemFromReel(target));
     try {
       if (videoId && instance) await reportPeerTubeVideo({ videoId, instance, reason: "PEERTUBE_REPORT" });
       onNotice("Reported. This PeerTube video is hidden from your feed.");
@@ -716,7 +921,19 @@ export function ReelsScreen({
     } finally {
       setReportingId(null);
     }
-  }, [onNotice, reportingId]);
+  }, [onNotice, reportingId, signalTaste]);
+
+  // Not interested / Hide -4: hides the card here and trains on-device taste.
+  const notInterestedReel = useCallback((target: ReelItem) => {
+    const key = target.source === "peertube"
+      ? peerTubeItemKey(target.externalId, target.id)
+      : vyzuItemKey(target.id);
+    if (!key) return;
+    setPlayingPeerId((current) => (current === target.id ? null : current));
+    updateHygiene((current) => withHiddenItem(current, key));
+    signalTaste("not_interested", tasteItemFromReel(target));
+    onNotice("Noted — fewer videos like this on this device.");
+  }, [onNotice, signalTaste, updateHygiene]);
 
   const sendLiveChat = useCallback((rawBody?: string) => {
     const target = reel;
@@ -812,22 +1029,24 @@ export function ReelsScreen({
   }, [authenticated, prefs.reelsDailyLimit, todayIds]);
 
   const next = useCallback(() => {
-    if (!reels.length || guardGuestLimit()) return;
-    const targetIndex = (index + 1) % reels.length;
-    const target = reels[targetIndex];
+    if (!orderedReels.length || guardGuestLimit()) return;
+    const targetIndex = (index + 1) % orderedReels.length;
+    const target = orderedReels[targetIndex];
     if (guardDailyLimit(target)) return;
+    noteSkipIfQuick();
     setIndex(targetIndex);
     scrollReelsTo(targetIndex);
-  }, [guardDailyLimit, guardGuestLimit, index, reels, scrollReelsTo]);
+  }, [guardDailyLimit, guardGuestLimit, index, noteSkipIfQuick, orderedReels, scrollReelsTo]);
 
   const previous = useCallback(() => {
-    if (!reels.length || guardGuestLimit()) return;
-    const targetIndex = (index - 1 + reels.length) % reels.length;
-    const target = reels[targetIndex];
+    if (!orderedReels.length || guardGuestLimit()) return;
+    const targetIndex = (index - 1 + orderedReels.length) % orderedReels.length;
+    const target = orderedReels[targetIndex];
     if (guardDailyLimit(target)) return;
+    noteSkipIfQuick();
     setIndex(targetIndex);
     scrollReelsTo(targetIndex);
-  }, [guardDailyLimit, guardGuestLimit, index, reels, scrollReelsTo]);
+  }, [guardDailyLimit, guardGuestLimit, index, noteSkipIfQuick, orderedReels, scrollReelsTo]);
 
   // Keyboard navigation for desktop web (Arrow keys + Page keys).
   useEffect(() => {
@@ -910,7 +1129,7 @@ export function ReelsScreen({
   }
 
   const wrapStage = (body: React.ReactNode) => {
-    if (Platform.OS === "web" && reels.length > 0) {
+    if (Platform.OS === "web" && orderedReels.length > 0) {
       return (
         <View
           ref={webStageRef}
@@ -923,7 +1142,7 @@ export function ReelsScreen({
           <ScrollView
             ref={reelScrollRef}
             style={[styles.reelScroll, webVerticalScrollStyle, webSnapContainerStyle]}
-            contentContainerStyle={[styles.reelScrollContent, { height: stageHeight * reels.length }]}
+            contentContainerStyle={[styles.reelScrollContent, { height: stageHeight * orderedReels.length }]}
             onScroll={handleWebReelScroll}
             scrollEventThrottle={16}
             showsVerticalScrollIndicator
@@ -934,7 +1153,7 @@ export function ReelsScreen({
               <View style={[styles.player, styles.webPlayer]}>{body}</View>
             </View>
             <View pointerEvents="none" style={StyleSheet.absoluteFill}>
-              {reels.map((item, itemIndex) => (
+              {orderedReels.map((item, itemIndex) => (
                 <View
                   key={item.id}
                   pointerEvents="none"
@@ -969,6 +1188,7 @@ export function ReelsScreen({
                 />
               ) : (
                 <ReelPlayer
+                  key={reel.id}
                   reel={reel}
                   active={!commentsPost && !liveVisible}
                   paused={paused || Boolean(commentsPost) || liveVisible}
@@ -998,6 +1218,15 @@ export function ReelsScreen({
 
         {reel && loading ? (
           <View style={styles.loadingScrim} pointerEvents="none"><ActivityIndicator color="#FFFFFF" /></View>
+        ) : null}
+
+        {!clearMode ? (
+          <View style={styles.rankBar} pointerEvents="box-none">
+            <FeedModeToggle mode={feedMode} onChange={setFeedMode} />
+            <View style={styles.rankMoodWrap}>
+              <MoodFilterBar value={mood} onChange={setMood} dark />
+            </View>
+          </View>
         ) : null}
 
         {reel && !clearMode ? (
@@ -1110,6 +1339,10 @@ export function ReelsScreen({
                   <Text style={styles.railCount}>{reportingId === reel.id ? "…" : "Report"}</Text>
                 </Pressable>
               ) : null}
+              <Pressable onPress={() => notInterestedReel(reel)} style={styles.railAction} accessibilityLabel="Not interested — show fewer reels like this">
+                <Ionicons name="remove-circle-outline" size={25} color="#FFFFFF" />
+                <Text style={[styles.railCount, styles.railCountWide]}>Not interested</Text>
+              </Pressable>
               <Pressable
                 onPress={() => {
                   if (reel.source === "peertube") openPeerTubeSource(reel);
@@ -1171,6 +1404,11 @@ export function ReelsScreen({
 
             {!chatOpen ? (
               <View style={styles.reelBottom}>
+                {currentReason ? (
+                  <View style={styles.reelReasonRow}>
+                    <TasteReasonChip reason={currentReason} dark />
+                  </View>
+                ) : null}
                 <View style={styles.creatorRow}>
                   <Text style={styles.creatorHandle}>@{reel.author.username}</Text>
                   {reel.author.isVerified ? <Ionicons name="checkmark-circle" size={14} color={colors.cyan} /> : null}
@@ -1384,7 +1622,9 @@ const styles = StyleSheet.create({
   gateIcon: { width: 72, height: 72, borderRadius: 26, alignItems: "center", justifyContent: "center", backgroundColor: "rgba(6,182,212,0.16)", borderWidth: 1, borderColor: "rgba(255,255,255,0.14)" },
   gateTitle: { color: "#FFFFFF", fontSize: 24, fontWeight: "800", letterSpacing: -0.8, textAlign: "center" },
   gateCopy: { color: "rgba(255,255,255,0.75)", fontSize: 12, lineHeight: 19, textAlign: "center", marginBottom: 6 },
-  guestRibbonWrap: { position: "absolute", top: 58, left: 14, right: 14, zIndex: 11, alignItems: "flex-start" },
+  rankBar: { position: "absolute", top: 58, left: 12, right: 12, zIndex: 13, flexDirection: "row", alignItems: "center", gap: 7, height: 36 },
+  rankMoodWrap: { flex: 1, minWidth: 0, height: 36, justifyContent: "center" },
+  guestRibbonWrap: { position: "absolute", top: 100, left: 14, right: 14, zIndex: 11, alignItems: "flex-start" },
   previewPill: { flexDirection: "row", alignItems: "center", gap: 6, minHeight: 32, maxWidth: "100%", paddingLeft: 10, paddingRight: 4, paddingVertical: 4, borderRadius: 16, backgroundColor: "rgba(9,9,11,0.66)", borderWidth: 1, borderColor: "rgba(255,255,255,0.2)" },
   previewPillText: { flexShrink: 1, color: "#FFFFFF", fontSize: 9, lineHeight: 13, fontWeight: "700" },
   guestCounterPill: { flexDirection: "row", alignItems: "center", gap: 5, height: 24, marginTop: 6, paddingLeft: 9, paddingRight: 9, borderRadius: 99, backgroundColor: "rgba(9,9,11,0.56)", borderWidth: 1, borderColor: "rgba(255,255,255,0.16)" },
@@ -1400,7 +1640,7 @@ const styles = StyleSheet.create({
   iconButton: { width: 37, height: 37, borderRadius: 13, alignItems: "center", justifyContent: "center", backgroundColor: "rgba(9,9,11,0.42)", borderWidth: 1, borderColor: "rgba(255,255,255,0.14)" },
   liveButton: { backgroundColor: "rgba(225,29,72,0.9)", borderColor: "rgba(255,255,255,0.25)", borderWidth: 1, borderRadius: 99, height: 37, flexDirection: "row", alignItems: "center", gap: 6, paddingHorizontal: 12 },
   liveDot: { width: 6, height: 6, borderRadius: 4, backgroundColor: "#FFFFFF" },
-  tunerPanelWrap: { position: "absolute", top: 60, left: 14, right: 14, zIndex: 20 },
+  tunerPanelWrap: { position: "absolute", top: 102, left: 14, right: 14, zIndex: 20 },
   tunerPanel: { padding: 15, borderRadius: 19, backgroundColor: "rgba(17,17,22,0.9)" },
   tunerHeading: { flexDirection: "row", justifyContent: "space-between", alignItems: "center" },
   tunerTitle: { color: colors.text, fontSize: 13, fontWeight: "800" },
@@ -1409,6 +1649,7 @@ const styles = StyleSheet.create({
   rightRail: { position: "absolute", right: 8, bottom: 24, zIndex: 8, alignItems: "center", gap: 15 },
   railAction: { alignItems: "center", gap: 3, minWidth: 48 },
   railCount: { color: "#FFFFFF", fontSize: 9, fontWeight: "700", textShadowColor: "#000000", textShadowRadius: 6 },
+  railCountWide: { fontSize: 7.5, maxWidth: 52, textAlign: "center" },
   avatarWrap: { position: "relative", marginBottom: 3 },
   railAvatarImage: { width: 44, height: 44, borderRadius: 22, borderWidth: 2, borderColor: "#FFFFFF", backgroundColor: "#222" },
   followBadge: { position: "absolute", bottom: -6, alignSelf: "center", width: 20, height: 20, borderRadius: 10, backgroundColor: colors.rose, alignItems: "center", justifyContent: "center", borderWidth: 1.5, borderColor: "#120B20" },
@@ -1417,6 +1658,7 @@ const styles = StyleSheet.create({
   recordInner: { width: 25, height: 25, borderRadius: 13, backgroundColor: "#7C3AED", alignItems: "center", justifyContent: "center" },
   recordInnerSource: { width: 23, height: 23, borderRadius: 12, backgroundColor: "rgba(124,58,237,0.72)" },
   reelBottom: { position: "absolute", left: 14, right: 68, bottom: 14, zIndex: 7 },
+  reelReasonRow: { alignSelf: "flex-start", marginBottom: 8 },
   creatorRow: { flexDirection: "row", alignItems: "center", gap: 7, marginBottom: 8 },
   creatorHandle: { color: "#FFFFFF", fontSize: 13, fontWeight: "800", textShadowColor: "#000000", textShadowRadius: 6 },
   followPill: { paddingVertical: 5, paddingHorizontal: 11, borderRadius: 99, borderWidth: 1, borderColor: "rgba(255,255,255,0.85)", marginLeft: 2 },

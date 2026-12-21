@@ -27,7 +27,11 @@ export interface Preferences {
   dataSaver: boolean;
   /** Cursor-reactive ambient canvas on desktop web. */
   ambientMotion: boolean;
+  /** "forYou" re-ranks on-device with private taste; "latest" bypasses taste re-ranking. */
+  feedMode: FeedMode;
 }
+
+export type FeedMode = "forYou" | "latest";
 
 export const DEFAULT_PREFERENCES: Preferences = {
   theme: "obsidian",
@@ -44,7 +48,8 @@ export const DEFAULT_PREFERENCES: Preferences = {
   reelDayIds: [],
   reelDayCount: 0,
   dataSaver: false,
-  ambientMotion: true
+  ambientMotion: true,
+  feedMode: "forYou"
 };
 
 const STORAGE_KEY = "vyzu.preferences.v1";
@@ -90,7 +95,8 @@ function sanitize(raw: unknown): Preferences {
     reelDayIds: Array.isArray(input.reelDayIds) ? input.reelDayIds.filter((id): id is string => typeof id === "string").slice(0, 500) : [],
     reelDayCount: typeof input.reelDayCount === "number" && Number.isFinite(input.reelDayCount) ? Math.max(0, Math.round(input.reelDayCount)) : 0,
     dataSaver: typeof input.dataSaver === "boolean" ? input.dataSaver : DEFAULT_PREFERENCES.dataSaver,
-    ambientMotion: typeof input.ambientMotion === "boolean" ? input.ambientMotion : DEFAULT_PREFERENCES.ambientMotion
+    ambientMotion: typeof input.ambientMotion === "boolean" ? input.ambientMotion : DEFAULT_PREFERENCES.ambientMotion,
+    feedMode: input.feedMode === "latest" ? "latest" : "forYou"
   };
 }
 

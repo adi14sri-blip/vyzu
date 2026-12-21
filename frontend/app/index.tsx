@@ -49,7 +49,7 @@ import {
   type ReelComment,
   type UserProfile
 } from "../src/services/api";
-import { readActiveVault, type StoredIdentity } from "../src/services/local-vault";
+import { readActiveVault, type MediaPointer, type StoredIdentity } from "../src/services/local-vault";
 import { colors, radius, spacing } from "../src/theme/tokens";
 import { webShellStyle, webVerticalScrollStyle } from "../src/theme/web-scroll";
 
@@ -85,6 +85,13 @@ function withVaultIdentity(profile: UserProfile, identity: StoredIdentity | null
 export default function AppIndex() {
   const [phase, setPhase] = useState<"boot" | "auth" | "app">("boot");
   const [tab, setTab] = useState<Tab>("Home");
+  /** Local Watched/Saved pointer being re-opened inside the Reels tab. */
+  const [reelFocusId, setReelFocusId] = useState<string | null>(null);
+  const openReelFromPointer = useCallback((pointer: MediaPointer) => {
+    setReelFocusId(pointer.id);
+    setTab("Reels");
+  }, []);
+  const clearReelFocus = useCallback(() => setReelFocusId(null), []);
   const [user, setUser] = useState<UserProfile | null>(null);
   const [authenticated, setAuthenticated] = useState(false);
   const [posts, setPosts] = useState<FeedPost[]>([]);
@@ -422,8 +429,8 @@ export default function AppIndex() {
         ) : null}
         <View style={styles.mobileMain}>
           <View style={styles.screen}>
-            {tab === "Home" ? <HomeScreen user={user} authenticated={authenticated} posts={posts} refreshing={feedLoading} onRefresh={refreshFeed} onComment={openPostComments} onNotice={notify} onCreate={() => setCreateVisible(true)} onInbox={() => setTab("Inbox")} onOpenSettings={() => setSettingsOpen(true)} onSignIn={() => setPhase("auth")} onUserUpdate={setUser} /> : null}
-            {tab === "Reels" ? <ReelsScreen onNotice={notify} authenticated={authenticated} user={user} onSignIn={() => setPhase("auth")} onCreateReel={() => { setCreateMode("Reel"); setCreateVisible(true); }} onReelsCountChange={setReelCount} onOpenSettings={() => setSettingsOpen(true)} onUserUpdate={setUser} /> : null}
+            {tab === "Home" ? <HomeScreen user={user} authenticated={authenticated} posts={posts} refreshing={feedLoading} onRefresh={refreshFeed} onComment={openPostComments} onNotice={notify} onCreate={() => setCreateVisible(true)} onInbox={() => setTab("Inbox")} onOpenSettings={() => setSettingsOpen(true)} onSignIn={() => setPhase("auth")} onUserUpdate={setUser} onOpenReel={openReelFromPointer} /> : null}
+            {tab === "Reels" ? <ReelsScreen onNotice={notify} authenticated={authenticated} user={user} onSignIn={() => setPhase("auth")} onCreateReel={() => { setCreateMode("Reel"); setCreateVisible(true); }} onReelsCountChange={setReelCount} onOpenSettings={() => setSettingsOpen(true)} onUserUpdate={setUser} focusReelId={reelFocusId} onFocusHandled={clearReelFocus} /> : null}
             {tab === "Hub" ? <HubScreen authenticated={authenticated} onSignIn={() => setPhase("auth")} onNotice={notify} /> : null}
             {tab === "Inbox" ? <InboxProfileScreen user={user} authenticated={authenticated} onNotice={notify} onSignOut={() => { void signOut(); }} onSignIn={() => setPhase("auth")} onOpenSettings={() => setSettingsOpen(true)} /> : null}
             {isMoreTab(tab) ? <ComingNextScreen section={MORE_SECTIONS.find((section) => section.name === tab) ?? MORE_SECTIONS[0]!} onBack={() => setTab("Home")} /> : null}

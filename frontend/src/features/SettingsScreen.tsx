@@ -21,6 +21,7 @@ import {
   exportVyzuBackup,
   parseVyzuBackup,
   readActiveVault,
+  resetVaultTaste,
   subscribeVault,
   vyzuBackupFilename,
   VYZU_BACKUP_MIME
@@ -129,6 +130,7 @@ export function SettingsScreen({
   const [restorePass, setRestorePass] = useState("");
   const [backupBusy, setBackupBusy] = useState<"export" | "restore" | null>(null);
   const [backupStatus, setBackupStatus] = useState<{ tone: "ok" | "error"; message: string } | null>(null);
+  const [tasteResetting, setTasteResetting] = useState(false);
 
   useEffect(() => {
     if (!visible) return;
@@ -273,6 +275,20 @@ export function SettingsScreen({
   const changeLimit = (delta: number) => {
     const next = Math.min(200, Math.max(5, prefs.reelsDailyLimit + delta));
     update({ reelsDailyLimit: next });
+  };
+
+  // Wipes on-device taste weights + locally hidden reported items (local vault only).
+  const resetTaste = async () => {
+    if (tasteResetting) return;
+    setTasteResetting(true);
+    try {
+      await resetVaultTaste();
+      onNotice("My Taste reset — on-device weights and locally hidden items cleared.");
+    } catch {
+      onNotice("Could not reset your taste on this device. Try again.");
+    } finally {
+      setTasteResetting(false);
+    }
   };
 
   const e2eeStatus = !authenticated
@@ -422,7 +438,7 @@ export function SettingsScreen({
             <View style={styles.card}>
               <View style={styles.boundaryRow}>
                 <View style={styles.boundaryBadgeLocal}><Ionicons name="lock-closed-outline" size={12} color={colors.cyan} /><Text style={styles.boundaryBadgeLocalText}>STRICTLY LOCAL</Text></View>
-                <Text style={styles.boundaryCopy}>Encrypted with AES-GCM-256 in your local vault before anything is written: messages and drafts mirrored to the vault, Saved Vault notes, preferences, saved external bookmarks, muted authors, hidden cards and your cached profile snapshot. Mute and Hide never leave this device.</Text>
+                <Text style={styles.boundaryCopy}>Encrypted with AES-GCM-256 in your local vault before anything is written: messages and drafts mirrored to the vault, Saved Vault notes, preferences, saved external bookmarks, muted authors, hidden cards and your cached profile snapshot. Your private Recommendation Engine (taste weights plus tiny ~200-byte Watched &amp; Saved video pointers — never video bytes, stream blobs or OTPs) lives only here and is never uploaded. External Reels and PeerTube videos are streamed in place, never downloaded, and inactive players unmount immediately. Mute, Hide, Not interested and Reset My Taste never leave this device.</Text>
               </View>
               <View style={styles.divider}>
                 <View style={styles.boundaryBadgeServer}><Ionicons name="cloud-outline" size={12} color={colors.violetLight} /><Text style={styles.boundaryBadgeServerText}>ON VYZU SERVERS</Text></View>
@@ -436,6 +452,26 @@ export function SettingsScreen({
                   </View>
                   <Text style={styles.e2eeCopy}>Vyzu is not for sexual content involving minors — ever. Zero-NSFW is the default: external feeds are server-filtered before they reach you, and any card can be reported, muted or hidden in one tap. Reports go to moderation; Mute and Hide are instant and local.</Text>
                 </View>
+              </View>
+              <View style={styles.divider}>
+                <View style={styles.row}>
+                  <Ionicons name="sparkles-outline" size={17} color={colors.violetLight} style={{ marginTop: 2 }} />
+                  <View style={{ flex: 1, minWidth: 0 }}>
+                    <Text style={styles.rowTitle}>Private Recommendation Engine · 100% on-device</Text>
+                    <Text style={styles.rowHint}>“For You” re-ranks Home and Reels right here on this device with 70% taste match + 30% fresh safe discovery. Signals: Like +3, Save +2, Open/Play +2, Quick skip / Not interested / Hide −4, Report −10, with gentle time decay. Zero-NSFW and your AgeTier always override taste. Nothing is uploaded and there is no ad profile.</Text>
+                  </View>
+                </View>
+                <Pressable
+                  onPress={() => void resetTaste()}
+                  disabled={tasteResetting}
+                  style={[styles.tasteResetButton, tasteResetting && { opacity: 0.55 }]}
+                  accessibilityRole="button"
+                  accessibilityLabel="Reset My Taste — clear on-device taste weights and locally hidden items"
+                >
+                  <Ionicons name="refresh-outline" size={14} color={colors.violetLight} />
+                  <Text style={styles.tasteResetText}>{tasteResetting ? "Resetting…" : "Reset My Taste"}</Text>
+                </Pressable>
+                <Text style={styles.footnote}>Clears every local taste weight and locally hidden reported item. Switches both Home and Reels back to an untouched “For You”. Your device stays signed in; nothing is sent to Vyzu servers.</Text>
               </View>
             </View>
 
@@ -707,5 +743,7 @@ const styles = StyleSheet.create({
   boundaryBadgeServer: { flexDirection: "row", alignItems: "center", gap: 5, alignSelf: "flex-start", paddingHorizontal: 8, paddingVertical: 4, borderRadius: 99, backgroundColor: "rgba(124,58,237,0.12)", borderWidth: 1, borderColor: "rgba(167,139,250,0.24)" },
   boundaryBadgeServerText: { color: colors.violetLight, fontSize: 8, fontWeight: "800", letterSpacing: 0.5 },
   boundaryCopy: { color: colors.textMuted, fontSize: 9.5, lineHeight: 14 },
-  safetyBox: { padding: 10, borderRadius: 12, backgroundColor: "rgba(52,211,153,0.06)", borderWidth: 1, borderColor: "rgba(52,211,153,0.2)", gap: 5 }
+  safetyBox: { padding: 10, borderRadius: 12, backgroundColor: "rgba(52,211,153,0.06)", borderWidth: 1, borderColor: "rgba(52,211,153,0.2)", gap: 5 },
+  tasteResetButton: { flexDirection: "row", alignItems: "center", gap: 7, alignSelf: "flex-start", marginTop: 10, paddingHorizontal: 12, minHeight: 36, borderRadius: 11, backgroundColor: "rgba(124,58,237,0.14)", borderWidth: 1, borderColor: "rgba(167,139,250,0.34)" },
+  tasteResetText: { color: colors.text, fontSize: 10, fontWeight: "800" }
 });

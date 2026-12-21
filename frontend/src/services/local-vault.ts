@@ -1,4 +1,5 @@
 import type { ConversationSummary, ExternalBookmark, InboxMessage, InboxNote, NumberStatus, UserProfile } from "./api";
+import { emptyTasteState, sanitizeTasteState, type TasteState } from "./taste-engine";
 
 /**
  * Local-first encrypted vault.
@@ -51,6 +52,74 @@ export interface StoredIdentity {
   verifiedAt: string | null;
 }
 
+/**
+ * Compact (~200 byte) reference pointer for a watched or saved video/Reel.
+ *
+ * Zero-storage lifecycle: the vault only ever keeps this tiny metadata so the
+ * user can search and re-open the item inside Vyzu. Video/audio bytes, stream
+ * URLs, embed blobs, OTP codes and unknown keys are never accepted here — the
+ * sanitizer whitelists exactly these fields.
+ */
+export interface MediaPointer {
+  id: string;
+  source: "vyzu" | "pixelfed" | "peertube" | "bluesky" | "openweb";
+  externalId: string;
+  title: string;
+  authorHandle: string;
+  thumbnailUrl: string | null;
+  tags: string[];
+  watchedAt: string;
+}
+
+export const MEDIA_POINTER_SOURCES: readonly MediaPointer["source"][] = ["vyzu", "pixelfed", "peertube", "bluesky", "openweb"];
+export const MAX_WATCHED_POINTERS = 60;
+export const MAX_SAVED_POINTERS = 100;
+const MEDIA_POINTER_ID_PATTERN = /^[A-Za-z0-9:._~@/+-]{1,200}$/;
+const MEDIA_POINTER_TAG_PATTERN = /^[\p{L}\p{N}_-]{1,32}$/u;
+
+/** Only tiny, whitelisted video/Reel pointer metadata can enter the vault. */
+export function sanitizeMediaPointers(raw: unknown, limit = MAX_WATCHED_POINTERS): MediaPointer[] {
+  if (!Array.isArray(raw)) return [];
+  const output: MediaPointer[] = [];
+  const seen = new Set<string>();
+  for (const entry of raw) {
+    if (!isRecord(entry)) continue;
+    const id = typeof entry.id === "string" ? entry.id.trim() : "";
+    const externalId = typeof entry.externalId === "string" ? entry.externalId.trim() : "";
+    const source = typeof entry.source === "string" ? entry.source : "";
+    if (!MEDIA_POINTER_ID_PATTERN.test(id) || !MEDIA_POINTER_ID_PATTERN.test(externalId)) continue;
+    if (!(MEDIA_POINTER_SOURCES as readonly string[]).includes(source)) continue;
+    if (seen.has(id)) continue;
+    seen.add(id);
+    const tags: string[] = [];
+    if (Array.isArray(entry.tags)) {
+      for (const tag of entry.tags) {
+        if (typeof tag !== "string") continue;
+        const normalized = tag.trim().replace(/^#+/, "").toLocaleLowerCase();
+        if (!normalized || !MEDIA_POINTER_TAG_PATTERN.test(normalized) || tags.includes(normalized)) continue;
+        tags.push(normalized);
+        if (tags.length >= 8) break;
+      }
+    }
+    const watchedMs = typeof entry.watchedAt === "string" ? Date.parse(entry.watchedAt) : Number.NaN;
+    output.push({
+      id,
+      source: source as MediaPointer["source"],
+      externalId,
+      title: typeof entry.title === "string" ? entry.title.replace(/\s+/g, " ").trim().slice(0, 140) || "Untitled" : "Untitled",
+      authorHandle:
+        typeof entry.authorHandle === "string"
+          ? entry.authorHandle.trim().replace(/^@+/, "").slice(0, 64)
+          : "",
+      thumbnailUrl: sanitizeHttpsUrl(entry.thumbnailUrl, 500),
+      tags,
+      watchedAt: Number.isFinite(watchedMs) ? new Date(watchedMs).toISOString() : new Date().toISOString()
+    });
+    if (output.length >= limit) break;
+  }
+  return output;
+}
+
 export interface VaultSnapshot {
   version: 1;
   updatedAt: string;
@@ -66,6 +135,12 @@ export interface VaultSnapshot {
   myNote: string | null;
   /** Saved external (PeerTube/Bluesky/Open Web) bookmarks, mirrored encrypted. */
   bookmarks: ExternalBookmark[];
+  /** On-device taste weights (encrypted, never uploaded for tracking). */
+  taste: TasteState;
+  /** Recent / Watched video pointers — tiny metadata only, never media bytes. */
+  watchedPointers: MediaPointer[];
+  /** Saved video pointers — tiny metadata only, never media bytes. */
+  savedPointers: MediaPointer[];
 }
 
 export interface VyzuBackupFile {
@@ -648,7 +723,10 @@ function sanitizeSnapshot(raw: unknown): VaultSnapshot | null {
     notes: Array.isArray(raw.notes) ? (raw.notes.filter(isRecord) as unknown as InboxNote[]) : [],
     drafts,
     myNote: typeof raw.myNote === "string" ? raw.myNote : null,
-    bookmarks
+    bookmarks,
+    taste: sanitizeTasteState(raw.taste),
+    watchedPointers: sanitizeMediaPointers(raw.watchedPointers, MAX_WATCHED_POINTERS),
+    savedPointers: sanitizeMediaPointers(raw.savedPointers, MAX_SAVED_POINTERS)
   };
 }
 
@@ -667,6 +745,9 @@ export function emptyVaultSnapshot(patch: Partial<VaultSnapshot> = {}): VaultSna
     drafts: {},
     myNote: null,
     bookmarks: [],
+    taste: emptyTasteState(),
+    watchedPointers: [],
+    savedPointers: [],
     ...patch
   };
 }
@@ -854,6 +935,76 @@ export async function removeVaultBookmark(source: ExternalBookmark["source"], ex
   await mutateSnapshot((current) => {
     const base = current ?? emptyVaultSnapshot();
     return { ...base, bookmarks: base.bookmarks.filter((item) => `${item.source}:${item.externalId}` !== key) };
+  });
+}
+
+// ---------------------------------------------------------------------------
+// On-device taste + tiny watched/saved pointers (encrypted local only)
+// ---------------------------------------------------------------------------
+
+/** Reads the on-device taste state from the encrypted vault (never uploaded). */
+export async function readVaultTaste(): Promise<TasteState> {
+  const snapshot = await loadSnapshotUnlocked();
+  return sanitizeTasteState(snapshot?.taste);
+}
+
+/**
+ * Serialized read-modify-write for the encrypted taste state. Signals arriving
+ * back-to-back are queued so none of them clobber each other.
+ */
+export async function updateVaultTaste(mutator: (current: TasteState) => TasteState): Promise<TasteState> {
+  let result: TasteState = emptyTasteState();
+  await mutateSnapshot((current) => {
+    const base = current ?? emptyVaultSnapshot();
+    const nextTaste = sanitizeTasteState(mutator(sanitizeTasteState(base.taste)));
+    result = nextTaste;
+    return { ...base, taste: nextTaste };
+  });
+  return result;
+}
+
+/** Wipes every local taste weight and locally reported item in one step. */
+export async function resetVaultTaste(now: number = Date.now()): Promise<TasteState> {
+  return updateVaultTaste(() => emptyTasteState(now));
+}
+
+/** Recent / Watched pointer: upserted to the front, capped and sanitized. */
+export async function recordWatchedPointer(pointer: MediaPointer): Promise<MediaPointer | null> {
+  const [safe] = sanitizeMediaPointers([pointer], 1);
+  if (!safe) return null;
+  await mutateSnapshot((current) => {
+    const base = current ?? emptyVaultSnapshot();
+    const rest = base.watchedPointers.filter((item) => item.id !== safe.id);
+    return { ...base, watchedPointers: [safe, ...rest].slice(0, MAX_WATCHED_POINTERS) };
+  });
+  return safe;
+}
+
+/** Saved pointer: upserted to the front of Saved (and refreshed in Watched). */
+export async function upsertSavedPointer(pointer: MediaPointer): Promise<MediaPointer | null> {
+  const [safe] = sanitizeMediaPointers([pointer], 1);
+  if (!safe) return null;
+  await mutateSnapshot((current) => {
+    const base = current ?? emptyVaultSnapshot();
+    const savedRest = base.savedPointers.filter((item) => item.id !== safe.id);
+    const watchedRest = base.watchedPointers.filter((item) => item.id !== safe.id);
+    return {
+      ...base,
+      savedPointers: [safe, ...savedRest].slice(0, MAX_SAVED_POINTERS),
+      watchedPointers: [safe, ...watchedRest].slice(0, MAX_WATCHED_POINTERS)
+    };
+  });
+  return safe;
+}
+
+/**
+ * Removes one Saved pointer. The item stays in Recent / Watched so the user
+ * can still find and re-open anything they already watched.
+ */
+export async function removeSavedPointer(id: string): Promise<void> {
+  await mutateSnapshot((current) => {
+    if (!current) return emptyVaultSnapshot();
+    return { ...current, savedPointers: current.savedPointers.filter((item) => item.id !== id) };
   });
 }
 

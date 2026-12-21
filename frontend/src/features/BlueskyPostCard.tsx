@@ -2,6 +2,7 @@ import { memo, useMemo, useState } from "react";
 import { Image, Linking, Pressable, StyleSheet, Text, View } from "react-native";
 import { Ionicons } from "@expo/vector-icons";
 import { GlassSurface } from "../components/Primitives";
+import { TasteReasonChip } from "./FeedControls";
 import type { BlueskyFeedItem } from "../services/api";
 import { colors, radius } from "../theme/tokens";
 
@@ -42,10 +43,12 @@ export const BlueskyPostCard = memo(function BlueskyPostCard({
   interaction,
   busy,
   dataSaver = false,
+  reason = null,
   onToggleLike,
   onToggleSave,
   onOpenComments,
   onReport,
+  onNotInterested,
   onMuteAuthor,
   onHide
 }: {
@@ -57,10 +60,13 @@ export const BlueskyPostCard = memo(function BlueskyPostCard({
   busy?: boolean;
   /** Data-Saver Media: hold back remote images until the viewer taps to load them. */
   dataSaver?: boolean;
+  /** Subtle on-device taste explanation, e.g. "Because you like #tech". */
+  reason?: string | null;
   onToggleLike: (item: BlueskyFeedItem) => void;
   onToggleSave: (item: BlueskyFeedItem) => void;
   onOpenComments: (item: BlueskyFeedItem) => void;
   onReport: (item: BlueskyFeedItem) => void;
+  onNotInterested?: (item: BlueskyFeedItem) => void;
   onMuteAuthor: (item: BlueskyFeedItem) => void;
   onHide: (item: BlueskyFeedItem) => void;
 }) {
@@ -104,6 +110,7 @@ export const BlueskyPostCard = memo(function BlueskyPostCard({
               </View>
               {time ? <Text style={styles.postMeta}>{time}</Text> : null}
             </View>
+            {reason ? <View style={styles.reasonRow}><TasteReasonChip reason={reason} /></View> : null}
           </View>
           <Pressable
             onPress={() => { void Linking.openURL(item.url); }}
@@ -202,6 +209,18 @@ export const BlueskyPostCard = memo(function BlueskyPostCard({
             <Ionicons name="flag-outline" size={12} color={colors.textMuted} />
             <Text style={styles.reportText}>{reporting ? "Reporting…" : "Report"}</Text>
           </Pressable>
+          {onNotInterested ? (
+            <Pressable
+              onPress={() => onNotInterested(item)}
+              style={styles.hygieneButton}
+              hitSlop={6}
+              accessibilityRole="button"
+              accessibilityLabel="Not interested — show fewer posts like this"
+            >
+              <Ionicons name="remove-circle-outline" size={12} color={colors.textMuted} />
+              <Text style={styles.reportText}>Not interested</Text>
+            </Pressable>
+          ) : null}
           <Pressable
             onPress={() => onMuteAuthor(item)}
             style={styles.hygieneButton}
@@ -257,6 +276,7 @@ const styles = StyleSheet.create({
   },
   blueskyBadgeText: { color: colors.cyan, fontSize: 9, fontWeight: "700", letterSpacing: 0.1, flexShrink: 1 },
   postMeta: { color: colors.textQuiet, fontSize: 10 },
+  reasonRow: { marginTop: 5 },
   sourceMark: {
     paddingHorizontal: 7,
     paddingVertical: 5,

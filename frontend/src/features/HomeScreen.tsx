@@ -3,6 +3,7 @@ import {
   FlatList,
   Image,
   Linking,
+  Modal,
   Platform,
   Pressable,
   ScrollView,
@@ -22,6 +23,7 @@ import Animated, { FadeInDown } from "react-native-reanimated";
 import { Avatar, BrandHeader, GlassCard, GlassSurface, SectionHeading } from "../components/Primitives";
 import { AgeVerifierModal } from "./AgeVerifierModal";
 import { BlueskyPostCard, type BlueskyCardInteraction } from "./BlueskyPostCard";
+import { FeedModeToggle, MoodFilterBar, TasteReasonChip } from "./FeedControls";
 import { PeerTubePlayer } from "./PeerTubePlayer";
 import type {
   BlueskyFeedItem,
@@ -66,7 +68,36 @@ import {
   vyzuItemKey,
   type FeedHygieneState
 } from "../services/feed-hygiene";
-import { usePreferences } from "../services/preferences";
+import { readActiveVault, subscribeVault, type MediaPointer, type VaultSnapshot } from "../services/local-vault";
+import { usePreferences, type FeedMode } from "../services/preferences";
+import {
+  emptyTasteState,
+  isTasteItemHidden,
+  isTasteItemSafe,
+  itemMatchesMood,
+  rankTasteItems,
+  scoreTasteItem,
+  type MoodTopic,
+  type TasteItem,
+  type TasteSignal,
+  type TasteState
+} from "../services/taste-engine";
+import {
+  forgetSavedPointer,
+  mergePointers,
+  parsePeerTubePointer,
+  peerTubeEmbedUrlForPointer,
+  recordTasteSignal,
+  rememberSavedBluesky,
+  rememberSavedReel,
+  rememberWatchedReel,
+  searchPointers,
+  tasteItemFromBluesky,
+  tasteItemFromPointer,
+  tasteItemFromPost,
+  tasteItemFromReel,
+  undoTasteSignal
+} from "../services/taste-store";
 import { colors, radius, spacing } from "../theme/tokens";
 import { webVerticalScrollStyle } from "../theme/web-scroll";
 
@@ -74,7 +105,60 @@ const ExternalCommentsSheet = lazy(() => import("./ExternalCommentsSheet"));
 
 type HomeFeedEntry =
   | { kind: "post"; key: string; post: FeedPost }
-  | { kind: "bluesky"; key: string; post: BlueskyFeedItem };
+  | { kind: "bluesky"; key: string; post: BlueskyFeedItem }
+  | { kind: "pointer"; key: string; pointer: MediaPointer };
+
+/** Compact search result card for a local Watched / Saved video pointer. */
+const PointerCard = memo(function PointerCard({
+  pointer,
+  saved,
+  dataSaver,
+  onOpen
+}: {
+  pointer: MediaPointer;
+  saved: boolean;
+  dataSaver: boolean;
+  onOpen: (pointer: MediaPointer) => void;
+}) {
+  const sourceLabel =
+    pointer.source === "peertube" ? "PeerTube" : pointer.source === "bluesky" ? "Bluesky" : pointer.source === "pixelfed" ? "Pixelfed" : pointer.source === "openweb" ? "Open Web" : "Vyzu";
+  const watched = new Date(pointer.watchedAt);
+  const when = Number.isFinite(watched.getTime())
+    ? watched.toLocaleDateString(undefined, { month: "short", day: "numeric" })
+    : "";
+  return (
+    <Pressable
+      onPress={() => onOpen(pointer)}
+      accessibilityRole="button"
+      accessibilityLabel={`Re-open ${pointer.title} from your local ${saved ? "Saved" : "Watched"} list`}
+      style={styles.pointerCard}
+    >
+      <View style={styles.pointerThumb}>
+        {pointer.thumbnailUrl && !dataSaver ? (
+          <Image source={{ uri: pointer.thumbnailUrl }} resizeMode="cover" style={StyleSheet.absoluteFill} />
+        ) : (
+          <LinearGradient colors={["#312E81", "#0E7490"]} style={StyleSheet.absoluteFill} />
+        )}
+        <View style={styles.pointerPlay}><Ionicons name="play" size={14} color="#FFFFFF" /></View>
+      </View>
+      <View style={{ flex: 1, minWidth: 0 }}>
+        <View style={styles.pointerBadgeRow}>
+          <View style={styles.pointerSourceBadge}>
+            <Ionicons name="lock-closed-outline" size={9} color={colors.cyan} />
+            <Text style={styles.pointerSourceText}>{saved ? "SAVED" : "WATCHED"} · {sourceLabel}</Text>
+          </View>
+          {when ? <Text style={styles.pointerWhen}>{when}</Text> : null}
+        </View>
+        <Text numberOfLines={2} style={styles.pointerTitle}>{pointer.title}</Text>
+        <Text numberOfLines={1} style={styles.pointerMeta}>
+          {pointer.authorHandle ? `@${pointer.authorHandle}` : "Local pointer"}
+          {pointer.tags.length ? ` · ${pointer.tags.slice(0, 3).map((tag) => `#${tag}`).join(" ")}` : ""}
+        </Text>
+      </View>
+      <Ionicons name="chevron-forward" size={15} color={colors.textQuiet} />
+    </Pressable>
+  );
+});
 
 interface CommentTarget {
   source: ExternalSheetSource;
@@ -109,7 +193,9 @@ const PostCard = memo(function PostCard({
   onNotice,
   onReport,
   onMuteAuthor,
-  onHide
+  onHide,
+  reason = null,
+  onTasteLike
 }: {
   post: FeedPost;
   index: number;
@@ -120,6 +206,9 @@ const PostCard = memo(function PostCard({
   onReport: (post: FeedPost) => void;
   onMuteAuthor: (post: FeedPost) => void;
   onHide: (post: FeedPost) => void;
+  /** Subtle on-device taste chip, only when "For You" ranked this post. */
+  reason?: string | null;
+  onTasteLike?: (post: FeedPost, liked: boolean) => void;
 }) {
   const [liked, setLiked] = useState(false);
   const [count, setCount] = useState(post._count?.reactions ?? 0);
@@ -163,6 +252,7 @@ const PostCard = memo(function PostCard({
     const nextLiked = !liked;
     setLiked(nextLiked);
     setCount((value) => Math.max(0, value + (nextLiked ? 1 : -1)));
+    onTasteLike?.(post, nextLiked);
     try {
       if (nextLiked) await updateReaction(post.id, "LOVE");
       else await removeReaction(post.id);
@@ -201,6 +291,7 @@ const PostCard = memo(function PostCard({
                 </View>
               ) : null}
             </View>
+            {reason ? <View style={{ marginTop: 5 }}><TasteReasonChip reason={reason} /></View> : null}
           </View>
           <Pressable onPress={() => onHide(post)} hitSlop={9} accessibilityRole="button" accessibilityLabel={`Hide post by ${post.author.displayName}`}><Ionicons name="eye-off-outline" size={19} color={colors.textMuted} /></Pressable>
         </View>
@@ -251,7 +342,8 @@ export function HomeScreen({
   onInbox,
   onOpenSettings,
   onSignIn,
-  onUserUpdate
+  onUserUpdate,
+  onOpenReel
 }: {
   user: UserProfile | null;
   authenticated: boolean;
@@ -265,6 +357,8 @@ export function HomeScreen({
   onOpenSettings: () => void;
   onSignIn: () => void;
   onUserUpdate?: (user: UserProfile) => void;
+  /** Re-open a native/Pixelfed Reel inside the Reels tab from a local pointer. */
+  onOpenReel?: (pointer: MediaPointer) => void;
 }) {
   const [searchOpen, setSearchOpen] = useState(false);
   const [searchQuery, setSearchQuery] = useState("");
@@ -285,9 +379,39 @@ export function HomeScreen({
   const listRef = useRef<FlatList<HomeFeedEntry>>(null);
   const scrollOffsetRef = useRef(0);
   const viewportHeightRef = useRef(0);
-  const { prefs } = usePreferences();
+  const { prefs, update } = usePreferences();
   const { width } = useWindowDimensions();
   const maxWidth = width > 800 ? 680 : 620;
+  const feedMode: FeedMode = prefs.feedMode;
+  const setFeedMode = useCallback((mode: FeedMode) => update({ feedMode: mode }), [update]);
+  const [mood, setMood] = useState<MoodTopic>("all");
+  const [taste, setTaste] = useState<TasteState>(() => emptyTasteState());
+  const [watchedPointers, setWatchedPointers] = useState<MediaPointer[]>([]);
+  const [savedPointers, setSavedPointers] = useState<MediaPointer[]>([]);
+  /** Re-opened PeerTube pointer from local Watched/Saved (mounted only while open). */
+  const [pointerPlayer, setPointerPlayer] = useState<ReelItem | null>(null);
+
+  // Private taste state + tiny watched/saved pointers live only in the
+  // encrypted local vault; refreshing from it keeps every screen in sync.
+  useEffect(() => {
+    let active = true;
+    const applySnapshot = (snapshot: VaultSnapshot | null) => {
+      if (!active || !snapshot) return;
+      setTaste(snapshot.taste);
+      setWatchedPointers(snapshot.watchedPointers);
+      setSavedPointers(snapshot.savedPointers);
+    };
+    void readActiveVault().then(applySnapshot).catch(() => undefined);
+    const unsubscribe = subscribeVault((event) => applySnapshot(event.snapshot));
+    return () => {
+      active = false;
+      unsubscribe();
+    };
+  }, []);
+
+  const signalTaste = useCallback((signal: TasteSignal, item: TasteItem) => {
+    void recordTasteSignal(signal, item).catch(() => undefined);
+  }, []);
 
   // Device-local muted authors + hidden cards, loaded once and persisted on tap.
   useEffect(() => {
@@ -340,8 +464,19 @@ export function HomeScreen({
   }, []);
 
   const handleListScroll = useCallback((event: NativeSyntheticEvent<NativeScrollEvent>) => {
-    scrollOffsetRef.current = event.nativeEvent.contentOffset.y;
+    const offset = event.nativeEvent.contentOffset.y;
+    scrollOffsetRef.current = offset;
+    // Zero-storage lifecycle: scrolling the PeerTube rail away immediately
+    // unmounts the inline embed so no inactive player stays alive in RAM.
+    if (offset > Math.max(260, viewportHeightRef.current * 0.9)) {
+      setPlayingPeerId((current) => (current === null ? current : null));
+    }
   }, []);
+
+  // Feed mode, mood or search changes release any active embed immediately.
+  useEffect(() => {
+    setPlayingPeerId(null);
+  }, [feedMode, mood, searchQuery]);
 
   const keyExtractor = useCallback((item: HomeFeedEntry) => item.key, []);
 
@@ -420,7 +555,67 @@ export function HomeScreen({
       return;
     }
     setPlayingPeerId(item.id);
+    // Stream-only playback: remember a tiny pointer + +2 "open" taste signal.
+    signalTaste("open", tasteItemFromReel(item));
+    void rememberWatchedReel(item).catch(() => undefined);
   };
+
+  const openPointer = useCallback((pointer: MediaPointer) => {
+    // Prefer the live item (so likes/comments stay wired); otherwise stream the
+    // PeerTube embed from the allowlisted URL derived from the tiny pointer.
+    const livePeer = peerTubeItems.find((item) => item.id === pointer.id);
+    if (livePeer) {
+      handlePeerTubeTap(livePeer);
+      listRef.current?.scrollToOffset({ offset: 0, animated: true });
+      return;
+    }
+    signalTaste("open", tasteItemFromPointer(pointer));
+    if (pointer.source === "peertube") {
+      const parsed = parsePeerTubePointer(pointer);
+      const embedUrl = peerTubeEmbedUrlForPointer(pointer);
+      if (!parsed || !embedUrl) {
+        onNotice("This video can’t be re-opened safely in Vyzu. Open PeerTube for the source.");
+        return;
+      }
+      const synthesized: ReelItem = {
+        id: pointer.id,
+        source: "peertube",
+        caption: pointer.title,
+        title: pointer.title,
+        tags: [...pointer.tags],
+        sound: "",
+        createdAt: pointer.watchedAt,
+        shareUrl: null,
+        author: {
+          id: pointer.authorHandle || parsed.instance,
+          username: pointer.authorHandle || parsed.instance,
+          displayName: pointer.authorHandle || parsed.instance,
+          avatarUrl: null,
+          isVerified: false,
+          following: false,
+          isSelf: false
+        },
+        video: { assetId: "", playbackUrl: null, previewUrl: pointer.thumbnailUrl, width: null, height: null },
+        likes: 0,
+        comments: 0,
+        views: 0,
+        liked: false,
+        saved: true,
+        following: false,
+        thumbnailUrl: pointer.thumbnailUrl,
+        embedUrl,
+        watchUrl: `https://${parsed.instance}/w/${parsed.videoId}`,
+        instance: parsed.instance,
+        videoId: parsed.videoId,
+        externalId: pointer.externalId,
+        channel: { name: pointer.authorHandle, displayName: pointer.authorHandle || parsed.instance, url: null }
+      };
+      setPointerPlayer(synthesized);
+      return;
+    }
+    if (onOpenReel) onOpenReel(pointer);
+    else onNotice("Open the Reels tab to watch this again.");
+  }, [handlePeerTubeTap, onNotice, onOpenReel, peerTubeItems, signalTaste]);
 
   const openPeerTubeSource = useCallback((item: ReelItem) => {
     if (item.watchUrl) {
@@ -441,6 +636,17 @@ export function HomeScreen({
       if (pending) setPlayingPeerId(pending);
     }
   };
+
+  const tasteItemForExternal = useCallback((source: ExternalSheetSource, externalId: string): TasteItem => {
+    if (source === "peertube") {
+      const found = peerTubeItems.find((item) => item.id === externalId);
+      if (found) return tasteItemFromReel(found);
+      return { id: peerTubeItemKey(externalId) ?? externalId, source: "peertube", tags: [] };
+    }
+    const found = blueskyItems.find((item) => item.id === externalId);
+    if (found) return tasteItemFromBluesky(found);
+    return { id: blueskyItemKey(externalId) ?? externalId, source: "bluesky", tags: [] };
+  }, [blueskyItems, peerTubeItems]);
 
   const toggleExternalLike = useCallback(async (source: ExternalSheetSource, externalId: string) => {
     if (!authenticated) {
@@ -467,11 +673,15 @@ export function HomeScreen({
         ? await unlikeExternalItem(source, externalId)
         : await likeExternalItem(source, externalId);
       applyInteraction({ ...base, likedByMe: result.likedByMe, vyzuLikesCount: result.vyzuLikesCount });
+      // Like +3, un-like balances it back; the weight never leaves this device.
+      const tasteItem = tasteItemForExternal(source, externalId);
+      if (result.likedByMe) signalTaste("like", tasteItem);
+      else void undoTasteSignal("like", tasteItem).catch(() => undefined);
     } catch (error) {
       applyInteraction(base);
       onNotice(error instanceof Error ? error.message : "Could not update your like.");
     }
-  }, [applyInteraction, authenticated, onNotice, onSignIn]);
+  }, [applyInteraction, authenticated, onNotice, onSignIn, signalTaste, tasteItemForExternal]);
 
   const toggleExternalSave = useCallback(async (
     source: ExternalSheetSource,
@@ -498,11 +708,26 @@ export function HomeScreen({
         ? await unbookmarkExternalItem(source, externalId)
         : await bookmarkExternalItem(source, externalId, meta);
       applyInteraction({ ...base, bookmarkedByMe: result.bookmarkedByMe });
+      const tasteItem = tasteItemForExternal(source, externalId);
+      if (result.bookmarkedByMe) {
+        signalTaste("save", tasteItem);
+        // Saved + Watched stay as tiny encrypted pointers so Search Vyzu can re-open them.
+        if (source === "peertube") {
+          const found = peerTubeItems.find((item) => item.id === externalId);
+          if (found) void rememberSavedReel(found).catch(() => undefined);
+        } else {
+          const found = blueskyItems.find((item) => item.id === externalId);
+          if (found) void rememberSavedBluesky(found).catch(() => undefined);
+        }
+      } else {
+        void undoTasteSignal("save", tasteItem).catch(() => undefined);
+        void forgetSavedPointer(externalId).catch(() => undefined);
+      }
     } catch (error) {
       applyInteraction(base);
       onNotice(error instanceof Error ? error.message : "Could not update your bookmark.");
     }
-  }, [applyInteraction, authenticated, onNotice, onSignIn]);
+  }, [applyInteraction, authenticated, blueskyItems, onNotice, onSignIn, peerTubeItems, signalTaste, tasteItemForExternal]);
 
   const openComments = useCallback((target: CommentTarget) => {
     if (!authenticated) {
@@ -560,6 +785,7 @@ export function HomeScreen({
     setReportingBlueskyId(item.id);
     setBlueskyItems((current) => current.filter((entry) => entry.id !== item.id));
     await rememberReportedBlueskyId(item.id);
+    signalTaste("report", tasteItemFromBluesky(item));
     try {
       await reportBlueskyPost({ id: item.id, url: item.url, reason: "BLUESKY_REPORT" });
       onNotice("Reported. This Bluesky post is hidden from your feed.");
@@ -569,7 +795,7 @@ export function HomeScreen({
       reportingBlueskyRef.current = null;
       setReportingBlueskyId(null);
     }
-  }, [onNotice]);
+  }, [onNotice, signalTaste]);
 
   const reportPeerTubeItem = async (item: ReelItem) => {
     if (reportingPeerId) return;
@@ -579,6 +805,7 @@ export function HomeScreen({
     setPlayingPeerId((current) => (current === item.id ? null : current));
     setPeerTubeItems((current) => current.filter((entry) => entry.id !== item.id));
     await rememberReportedPeerTubeId(item.id);
+    signalTaste("report", tasteItemFromReel(item));
     try {
       if (videoId && instance) await reportPeerTubeVideo({ videoId, instance, reason: "PEERTUBE_REPORT" });
       onNotice("Reported. This PeerTube video is hidden from your feed.");
@@ -594,8 +821,17 @@ export function HomeScreen({
     const key = blueskyItemKey(item.id);
     if (!key) return;
     updateHygiene((current) => withHiddenItem(current, key));
+    signalTaste("hide", tasteItemFromBluesky(item));
     onNotice("Hidden on this device.");
-  }, [onNotice, updateHygiene]);
+  }, [onNotice, signalTaste, updateHygiene]);
+
+  const notInterestedBluesky = useCallback((item: BlueskyFeedItem) => {
+    const key = blueskyItemKey(item.id);
+    if (!key) return;
+    updateHygiene((current) => withHiddenItem(current, key));
+    signalTaste("not_interested", tasteItemFromBluesky(item));
+    onNotice("Noted — fewer posts like this on this device.");
+  }, [onNotice, signalTaste, updateHygiene]);
 
   const muteBlueskyAuthor = useCallback((item: BlueskyFeedItem) => {
     const key = blueskyAuthorKey(item.author.handle || item.author.username);
@@ -609,8 +845,18 @@ export function HomeScreen({
     if (!key) return;
     setPlayingPeerId((current) => (current === item.id ? null : current));
     updateHygiene((current) => withHiddenItem(current, key));
+    signalTaste("hide", tasteItemFromReel(item));
     onNotice("Hidden on this device.");
-  }, [onNotice, updateHygiene]);
+  }, [onNotice, signalTaste, updateHygiene]);
+
+  const notInterestedPeerTube = useCallback((item: ReelItem) => {
+    const key = peerTubeItemKey(item.externalId, item.id);
+    if (!key) return;
+    setPlayingPeerId((current) => (current === item.id ? null : current));
+    updateHygiene((current) => withHiddenItem(current, key));
+    signalTaste("not_interested", tasteItemFromReel(item));
+    onNotice("Noted — fewer videos like this on this device.");
+  }, [onNotice, signalTaste, updateHygiene]);
 
   const mutePeerTubeAuthor = useCallback((item: ReelItem) => {
     const key = peerTubeAuthorKey(item.instance, item.channel?.name ?? item.channel?.displayName ?? item.author?.username);
@@ -627,8 +873,9 @@ export function HomeScreen({
     const key = vyzuItemKey(post.id);
     if (!key) return;
     updateHygiene((current) => withHiddenItem(current, key));
+    signalTaste("hide", tasteItemFromPost(post));
     onNotice("Post hidden on this device.");
-  }, [onNotice, updateHygiene]);
+  }, [onNotice, signalTaste, updateHygiene]);
 
   const muteNativeAuthor = useCallback((post: FeedPost) => {
     const key = vyzuAuthorKey(post.author.id, post.author.username);
@@ -644,6 +891,7 @@ export function HomeScreen({
       return;
     }
     setReportingNativeId(post.id);
+    signalTaste("report", tasteItemFromPost(post));
     try {
       await reportPost({ postId: post.id, reason: "COMMUNITY_REPORT" });
       const key = vyzuItemKey(post.id);
@@ -654,7 +902,13 @@ export function HomeScreen({
     } finally {
       setReportingNativeId(null);
     }
-  }, [authenticated, onNotice, onSignIn, reportingNativeId, updateHygiene]);
+  }, [authenticated, onNotice, onSignIn, reportingNativeId, signalTaste, updateHygiene]);
+
+  const tasteLikeNativePost = useCallback((post: FeedPost, liked: boolean) => {
+    const item = tasteItemFromPost(post);
+    if (liked) signalTaste("like", item);
+    else void undoTasteSignal("like", item).catch(() => undefined);
+  }, [signalTaste]);
 
   const blueskyInteractions = useMemo(() => {
     const map: Record<string, BlueskyCardInteraction> = {};
@@ -672,8 +926,31 @@ export function HomeScreen({
     return map;
   }, [blueskyItems, externalInteractions]);
 
+  const normalizedQuery = searchQuery.trim().toLocaleLowerCase();
+  // Cross-item Search Vyzu: local Watched/Saved pointers are searched alongside live feeds.
+  const localPointers = useMemo(
+    () => mergePointers(watchedPointers, savedPointers),
+    [watchedPointers, savedPointers]
+  );
+  const localMatches = useMemo(
+    () => (normalizedQuery ? searchPointers(localPointers, searchQuery, 6) : []),
+    [localPointers, normalizedQuery, searchQuery]
+  );
+  const savedPointerIds = useMemo(() => new Set(savedPointers.map((pointer) => pointer.id)), [savedPointers]);
+
   const renderEntry = useCallback(({ item, index }: ListRenderItemInfo<HomeFeedEntry>) => {
+    if (item.kind === "pointer") {
+      return (
+        <PointerCard
+          pointer={item.pointer}
+          saved={savedPointerIds.has(item.pointer.id)}
+          dataSaver={prefs.dataSaver}
+          onOpen={openPointer}
+        />
+      );
+    }
     if (item.kind === "bluesky") {
+      const reason = feedMode === "forYou" ? scoreTasteItem(tasteItemFromBluesky(item.post), taste).reason : null;
       return (
         <BlueskyPostCard
           item={item.post}
@@ -681,21 +958,26 @@ export function HomeScreen({
           fontSize={prefs.fontSize}
           reporting={reportingBlueskyId === item.post.id}
           dataSaver={prefs.dataSaver}
+          reason={reason}
           interaction={blueskyInteractions[item.post.id] ?? EMPTY_INTERACTION}
           onToggleLike={toggleBlueskyLike}
           onToggleSave={toggleBlueskySave}
           onOpenComments={openBlueskyComments}
           onReport={reportBlueskyItem}
+          onNotInterested={notInterestedBluesky}
           onMuteAuthor={muteBlueskyAuthor}
           onHide={hideBlueskyItem}
         />
       );
     }
+    const reason = feedMode === "forYou" ? scoreTasteItem(tasteItemFromPost(item.post), taste).reason : null;
     return (
       <PostCard
         post={item.post}
         index={index}
         authenticated={authenticated}
+        reason={reason}
+        onTasteLike={tasteLikeNativePost}
         onComment={onComment}
         onSignIn={onSignIn}
         onNotice={onNotice}
@@ -707,41 +989,55 @@ export function HomeScreen({
   }, [
     authenticated,
     blueskyInteractions,
+    feedMode,
     hideBlueskyItem,
     hideNativePost,
     muteBlueskyAuthor,
     muteNativeAuthor,
+    notInterestedBluesky,
     onComment,
     onNotice,
     onSignIn,
     openBlueskyComments,
+    openPointer,
     prefs.dataSaver,
     prefs.fontSize,
     reportBlueskyItem,
     reportNativePost,
     reportingBlueskyId,
+    savedPointerIds,
+    taste,
+    tasteLikeNativePost,
     toggleBlueskyLike,
     toggleBlueskySave
   ]);
 
+  const viewerTier = user?.ageTier ?? null;
   const basePosts = useMemo(() => {
     const native = authenticated ? posts : [];
     return filterFeedHygiene(native, hygiene, (post) => ({
       authorKeys: [vyzuAuthorKey(post.author.id, post.author.username)],
       itemKeys: [vyzuItemKey(post.id)]
-    }));
-  }, [posts, authenticated, hygiene]);
+    })).filter((post) => {
+      // Hard safety + locally hidden items + mood filter always run before taste ranking.
+      const item = tasteItemFromPost(post);
+      return isTasteItemSafe(item, viewerTier) && !isTasteItemHidden(taste, item.id) && itemMatchesMood(item, mood);
+    });
+  }, [posts, authenticated, hygiene, taste, mood, viewerTier]);
   const displayPosts = useMemo(
     () => (feedFilter === "topics" ? basePosts.filter((post) => /#\w+/.test(post.caption ?? "")) : basePosts),
     [basePosts, feedFilter]
   );
-  // Muted authors and hidden cards are filtered before anything reaches the list.
+  // Muted authors, hidden cards, safety and mood filters run before taste ranking.
   const visibleBlueskyItems = useMemo(
     () => filterFeedHygiene(blueskyItems, hygiene, (item) => ({
       authorKeys: [blueskyAuthorKey(item.author.handle || item.author.username)],
       itemKeys: [blueskyItemKey(item.id)]
-    })),
-    [blueskyItems, hygiene]
+    })).filter((item) => {
+      const tasteItem = tasteItemFromBluesky(item);
+      return isTasteItemSafe(tasteItem, viewerTier) && !isTasteItemHidden(taste, tasteItem.id) && itemMatchesMood(tasteItem, mood);
+    }),
+    [blueskyItems, hygiene, taste, mood, viewerTier]
   );
   const visiblePeerTubeItems = useMemo(
     () => filterFeedHygiene(peerTubeItems, hygiene, (item) => ({
@@ -750,11 +1046,19 @@ export function HomeScreen({
     })),
     [peerTubeItems, hygiene]
   );
+  // Reels/PeerTube rail uses the exact same on-device taste ranking (Latest bypasses it).
+  const rankedPeerTube = useMemo(
+    () => rankTasteItems(
+      visiblePeerTubeItems.map((item) => ({ ...tasteItemFromReel(item), reel: item })),
+      taste,
+      { mode: feedMode, mood, viewerTier }
+    ),
+    [visiblePeerTubeItems, taste, feedMode, mood, viewerTier]
+  );
   const displayBluesky = useMemo(
     () => (feedFilter === "topics" ? visibleBlueskyItems.filter((item) => /#\w+/.test(item.text)) : visibleBlueskyItems),
     [visibleBlueskyItems, feedFilter]
   );
-  const normalizedQuery = searchQuery.trim().toLocaleLowerCase();
   const filteredPosts = useMemo(
     () => (normalizedQuery
       ? displayPosts.filter((post) =>
@@ -774,30 +1078,41 @@ export function HomeScreen({
     [displayBluesky, normalizedQuery]
   );
   // Merge safe Bluesky posts into the main Home feed: one after every three
-  // Vyzu posts (or all of them when the Vyzu feed is empty).
+  // Vyzu posts (or all of them when the Vyzu feed is empty). "For You" then
+  // re-ranks the mix with the 70/30 taste + discovery blend; "Latest" keeps it.
   const feedEntries = useMemo<HomeFeedEntry[]>(() => {
-    const entries: HomeFeedEntry[] = [];
+    const scored: Array<{ entry: HomeFeedEntry; score: number }> = [];
+    const now = Date.now();
+    const push = (entry: HomeFeedEntry, tasteItem: TasteItem) => {
+      scored.push({ entry, score: scoreTasteItem(tasteItem, taste, now).score });
+    };
     let blueskyIndex = 0;
     const step = filteredPosts.length > 0 ? 3 : 1;
     for (let postIndex = 0; postIndex < filteredPosts.length; postIndex += 1) {
       const post = filteredPosts[postIndex];
       if (!post) continue;
-      entries.push({ kind: "post", key: post.id, post });
+      push({ kind: "post", key: `post:${post.id}`, post }, tasteItemFromPost(post));
       if ((postIndex + 1) % step === 0 && blueskyIndex < filteredBluesky.length) {
         const blueskyItem = filteredBluesky[blueskyIndex];
         if (blueskyItem) {
-          entries.push({ kind: "bluesky", key: blueskyItem.id, post: blueskyItem });
+          push({ kind: "bluesky", key: `bluesky:${blueskyItem.id}`, post: blueskyItem }, tasteItemFromBluesky(blueskyItem));
           blueskyIndex += 1;
         }
       }
     }
     while (blueskyIndex < filteredBluesky.length) {
       const blueskyItem = filteredBluesky[blueskyIndex];
-      if (blueskyItem) entries.push({ kind: "bluesky", key: blueskyItem.id, post: blueskyItem });
+      if (blueskyItem) push({ kind: "bluesky", key: `bluesky:${blueskyItem.id}`, post: blueskyItem }, tasteItemFromBluesky(blueskyItem));
       blueskyIndex += 1;
     }
-    return entries;
-  }, [filteredPosts, filteredBluesky]);
+    if (feedMode === "forYou") scored.sort((a, b) => b.score - a.score);
+    const pointerEntries: HomeFeedEntry[] = localMatches.map((pointer) => ({
+      kind: "pointer",
+      key: `pointer:${pointer.id}`,
+      pointer
+    }));
+    return [...pointerEntries, ...scored.map((entry) => entry.entry)];
+  }, [filteredPosts, filteredBluesky, feedMode, taste, localMatches]);
   const headerGap = prefs.density === "compact" ? 11 : prefs.density === "airy" ? 20 : 15;
 
   const listHeader = (
@@ -822,11 +1137,11 @@ export function HomeScreen({
         <View style={styles.searchField}>
           <Ionicons name="search-outline" size={17} color={colors.textQuiet} />
           <TextInput
-            accessibilityLabel="Search posts and creators"
+            accessibilityLabel="Search Vyzu: live feeds, watched and saved"
             autoFocus
             value={searchQuery}
             onChangeText={setSearchQuery}
-            placeholder="Search posts and creators"
+            placeholder="Search Vyzu — live feeds, watched & saved"
             placeholderTextColor={colors.textQuiet}
             returnKeyType="search"
             autoCapitalize="none"
@@ -848,6 +1163,15 @@ export function HomeScreen({
         <Pressable onPress={authenticated ? onCreate : onSignIn} style={styles.composerInput}><Text style={styles.composerPlaceholder}>{authenticated ? "What’s on your mind?" : "Sign in to share a post"}</Text><Ionicons name="image-outline" size={19} color={colors.green} /></Pressable>
         <Pressable onPress={authenticated ? onCreate : onSignIn} style={styles.composerPlus} accessibilityLabel="Create a post"><Ionicons name="add" size={22} color="#FFFFFF" /></Pressable>
       </View>
+      <View style={styles.rankRow}>
+        <FeedModeToggle mode={feedMode} onChange={setFeedMode} />
+        <Text numberOfLines={2} style={styles.rankHint}>
+          {feedMode === "forYou"
+            ? "Private on-device ranking · 70% taste + 30% fresh discovery · never uploaded"
+            : "Latest · original order, taste re-ranking bypassed"}
+        </Text>
+      </View>
+      <MoodFilterBar value={mood} onChange={setMood} />
       <View style={styles.feedFilterRow}>
         {([
           { id: "following" as const, label: "Following", icon: "people-outline" as const },
@@ -873,18 +1197,19 @@ export function HomeScreen({
         })}
         <Pressable onPress={onRefresh} style={styles.refreshButton} accessibilityLabel="Refresh feed"><Ionicons name="refresh-outline" size={16} color={refreshing ? colors.violetLight : colors.textQuiet} /></Pressable>
       </View>
-      {authenticated && visiblePeerTubeItems.length > 0 ? (
+      {authenticated && rankedPeerTube.length > 0 ? (
         <View style={styles.peerTubeSection}>
           <View style={styles.peerTubeHeading}>
             <View style={styles.peerTubeHeadingIcon}><Ionicons name="play-circle-outline" size={16} color={colors.amber} /></View>
             <View style={{ flex: 1 }}>
               <Text style={styles.peerTubeHeadingTitle}>From PeerTube</Text>
-              <Text style={styles.peerTubeHeadingCopy}>Free &amp; open videos · safely filtered for your age group</Text>
+              <Text style={styles.peerTubeHeadingCopy}>Free &amp; open videos · streamed in-app · never downloaded or stored</Text>
             </View>
-            <Text style={styles.peerTubeCount}>{visiblePeerTubeItems.length}</Text>
+            <Text style={styles.peerTubeCount}>{rankedPeerTube.length}</Text>
           </View>
           <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={styles.peerTubeRail}>
-            {visiblePeerTubeItems.map((item) => {
+            {rankedPeerTube.map(({ item: tasteEntry, score: tasteScore }) => {
+              const item = tasteEntry.reel;
               const summary = externalInteractions[item.id];
               const liked = summary?.likedByMe ?? false;
               const saved = summary?.bookmarkedByMe ?? false;
@@ -906,6 +1231,9 @@ export function HomeScreen({
                     <Text numberOfLines={2} style={styles.peerTubeSnippet}>
                       {item.title ?? item.descriptionSnippet ?? item.description ?? "Tap Play to watch inside Vyzu."}
                     </Text>
+                    {feedMode === "forYou" && tasteScore.reason ? (
+                      <View style={{ marginTop: 5 }}><TasteReasonChip reason={tasteScore.reason} /></View>
+                    ) : null}
                     <View style={styles.peerTubeEngagement}>
                       <Pressable
                         onPress={() => { void toggleExternalLike("peertube", item.id); }}
@@ -954,6 +1282,16 @@ export function HomeScreen({
                         <Text style={styles.peerTubeReportText}>{reportingPeerId === item.id ? "Reporting…" : "Report"}</Text>
                       </Pressable>
                       <Pressable
+                        onPress={() => notInterestedPeerTube(item)}
+                        style={styles.peerTubeReport}
+                        hitSlop={6}
+                        accessibilityRole="button"
+                        accessibilityLabel="Not interested in this PeerTube video"
+                      >
+                        <Ionicons name="remove-circle-outline" size={12} color={colors.textMuted} />
+                        <Text style={styles.peerTubeReportText}>Not interested</Text>
+                      </Pressable>
+                      <Pressable
                         onPress={() => mutePeerTubeAuthor(item)}
                         style={styles.peerTubeReport}
                         hitSlop={6}
@@ -999,7 +1337,7 @@ export function HomeScreen({
   const listFooter = (
     <View style={[styles.headerStack, { gap: headerGap, marginTop: feedEntries.length ? 0 : 11 }]}>
       {normalizedQuery && !feedEntries.length ? (
-        <View style={styles.emptyFeed}><Ionicons name="search-outline" size={25} color={colors.violetLight} /><Text style={styles.emptyFeedTitle}>No matches yet</Text><Text style={styles.emptyFeedCopy}>Try another post caption or creator name.</Text></View>
+        <View style={styles.emptyFeed}><Ionicons name="search-outline" size={25} color={colors.violetLight} /><Text style={styles.emptyFeedTitle}>No matches yet</Text><Text style={styles.emptyFeedCopy}>Search Vyzu looks through live posts, Bluesky, PeerTube, plus everything you watched or saved on this device. Try a creator, caption or #topic.</Text></View>
       ) : null}
       {feedFilter === "topics" && (basePosts.length > 0 || visibleBlueskyItems.length > 0) && !displayPosts.length && !displayBluesky.length && !normalizedQuery ? (
         <View style={styles.emptyFeed}><Ionicons name="pricetags-outline" size={25} color={colors.violetLight} /><Text style={styles.emptyFeedTitle}>No topic posts yet</Text><Text style={styles.emptyFeedCopy}>Add a #topic to your next post and it will show up here.</Text></View>
@@ -1068,6 +1406,43 @@ export function HomeScreen({
       <Suspense fallback={null}>
         <ExternalCommentsSheet {...commentSheetProps} />
       </Suspense>
+    ) : null}
+    {pointerPlayer && Platform.OS !== "web" ? (
+      <PeerTubePlayer
+        item={pointerPlayer}
+        variant="card"
+        playing
+        dataSaver={prefs.dataSaver}
+        onPlay={() => undefined}
+        onStop={() => setPointerPlayer(null)}
+      />
+    ) : null}
+    {pointerPlayer && Platform.OS === "web" ? (
+      <Modal visible transparent animationType="fade" onRequestClose={() => setPointerPlayer(null)}>
+        <View style={styles.pointerModalBackdrop}>
+          <View style={styles.pointerModalCard}>
+            <View style={styles.pointerModalHeader}>
+              <View style={{ flex: 1, minWidth: 0 }}>
+                <Text numberOfLines={1} style={styles.pointerModalTitle}>{pointerPlayer.title ?? "Watched video"}</Text>
+                <Text style={styles.pointerModalCopy}>Streaming from PeerTube · never downloaded or stored</Text>
+              </View>
+              <Pressable onPress={() => setPointerPlayer(null)} style={styles.pointerModalClose} accessibilityRole="button" accessibilityLabel="Close video" hitSlop={8}>
+                <Ionicons name="close" size={18} color="#FFFFFF" />
+              </Pressable>
+            </View>
+            <View style={styles.pointerModalPlayer}>
+              <PeerTubePlayer
+                item={pointerPlayer}
+                variant="card"
+                playing
+                dataSaver={prefs.dataSaver}
+                onPlay={() => undefined}
+                onStop={() => setPointerPlayer(null)}
+              />
+            </View>
+          </View>
+        </View>
+      </Modal>
     ) : null}
     </>
   );
@@ -1144,5 +1519,33 @@ const styles = StyleSheet.create({
   postHygieneButton: { flexDirection: "row", alignItems: "center", gap: 4, paddingVertical: 4, paddingHorizontal: 7, borderRadius: 8, backgroundColor: "rgba(255,255,255,0.04)" },
   postHygieneText: { color: colors.textMuted, fontSize: 9, fontWeight: "700" },
   saverPlaceholder: { alignItems: "center", justifyContent: "center", gap: 6, backgroundColor: "rgba(18,11,32,0.9)", borderWidth: 1, borderColor: colors.border, marginTop: 4 },
-  saverPlaceholderText: { color: colors.textMuted, fontSize: 9.5, fontWeight: "700" }
+  saverPlaceholderText: { color: colors.textMuted, fontSize: 9.5, fontWeight: "700" },
+  rankRow: { flexDirection: "row", alignItems: "center", gap: 10, minHeight: 34 },
+  rankHint: { flex: 1, color: colors.textQuiet, fontSize: 9, lineHeight: 12.5, fontWeight: "600" },
+  pointerCard: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 10,
+    padding: 9,
+    marginBottom: 11,
+    borderRadius: radius.lg,
+    backgroundColor: colors.surface,
+    borderWidth: 1,
+    borderColor: "rgba(6,182,212,0.28)"
+  },
+  pointerThumb: { width: 86, height: 54, borderRadius: 10, overflow: "hidden", alignItems: "center", justifyContent: "center", backgroundColor: "#120B20" },
+  pointerPlay: { width: 26, height: 26, borderRadius: 99, alignItems: "center", justifyContent: "center", backgroundColor: "rgba(9,9,11,0.58)", borderWidth: 1, borderColor: "rgba(255,255,255,0.3)" },
+  pointerBadgeRow: { flexDirection: "row", alignItems: "center", gap: 6 },
+  pointerSourceBadge: { flexDirection: "row", alignItems: "center", gap: 3, paddingHorizontal: 6, paddingVertical: 2, borderRadius: 99, backgroundColor: "rgba(6,182,212,0.10)", borderWidth: 1, borderColor: "rgba(6,182,212,0.24)" },
+  pointerSourceText: { color: colors.cyan, fontSize: 7.5, fontWeight: "800", letterSpacing: 0.3 },
+  pointerWhen: { color: colors.textQuiet, fontSize: 9, fontWeight: "600" },
+  pointerTitle: { color: colors.text, fontSize: 11.5, fontWeight: "700", marginTop: 4, lineHeight: 15 },
+  pointerMeta: { color: colors.textQuiet, fontSize: 9.5, marginTop: 3 },
+  pointerModalBackdrop: { flex: 1, alignItems: "center", justifyContent: "center", padding: 16, backgroundColor: "rgba(2,2,6,0.78)" },
+  pointerModalCard: { width: "100%", maxWidth: 560, padding: 12, borderRadius: 20, backgroundColor: "#0C0A14", borderWidth: 1, borderColor: "rgba(255,255,255,0.12)", gap: 10 },
+  pointerModalHeader: { flexDirection: "row", alignItems: "center", gap: 10 },
+  pointerModalTitle: { color: "#FFFFFF", fontSize: 13, fontWeight: "800" },
+  pointerModalCopy: { color: "rgba(255,255,255,0.6)", fontSize: 9.5, marginTop: 2 },
+  pointerModalClose: { width: 32, height: 32, borderRadius: 99, alignItems: "center", justifyContent: "center", backgroundColor: "rgba(255,255,255,0.10)" },
+  pointerModalPlayer: { width: "100%", aspectRatio: 16 / 9, borderRadius: 14, overflow: "hidden", backgroundColor: "#120B20" }
 });
