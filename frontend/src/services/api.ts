@@ -10,12 +10,16 @@ import {
 } from "./feed-hygiene";
 import {
   appendMirroredMessage,
+  clearVaultAuthSession,
   mirrorBookmarks,
   mirrorConversations,
   mirrorMessages,
   mirrorNotes,
   mirrorProfile,
+  readActiveVault,
+  readVaultAuthSession,
   removeVaultBookmark,
+  saveVaultAuthSession,
   upsertVaultBookmark
 } from "./local-vault";
 
@@ -26,10 +30,11 @@ const SLOW_REQUEST_MS = 2_000;
 const API_TIMEOUT_MS = 20_000;
 const MEDIA_UPLOAD_TIMEOUT_MS = 120_000;
 const REQUEST_TIMEOUT_MESSAGE = "Vyzu took too long to respond. Check your connection and try again.";
-const ACCESS_TOKEN_KEY = "vyzu.access-token";
-const REFRESH_TOKEN_KEY = "vyzu.refresh-token";
-const SESSION_USER_ID_KEY = "vyzu.session-user-id";
 const GUEST_REEL_ID_KEY = "vyzu.guest-reel-id";
+/** Legacy plaintext token keys: only ever removed now, never written. */
+const LEGACY_ACCESS_TOKEN_KEY = "vyzu.access-token";
+const LEGACY_REFRESH_TOKEN_KEY = "vyzu.refresh-token";
+const LEGACY_SESSION_USER_ID_KEY = "vyzu.session-user-id";
 let accessToken: string | null = null;
 let refreshToken: string | null = null;
 let sessionUserId: string | null = null;
@@ -351,7 +356,7 @@ export function absoluteApiUrl(path: string) {
 
 export interface ReelItem {
   id: string;
-  source: "vyzu" | "pixelfed" | "peertube";
+  source: "vyzu" | "pixelfed" | "peertube" | "atproto_video";
   caption: string;
   tags: string[];
   sound: string;
@@ -394,6 +399,21 @@ export interface ReelItem {
   videoId?: string;
   externalId?: string;
   channel?: { name: string; displayName: string; url: string | null };
+  /** AT Protocol / Skylight video fields (present when source === "atproto_video"). */
+  playlistUrl?: string | null;
+  originalUrl?: string;
+  /** AT URI (at://did:plc:.../app.bsky.feed.post/rkey) for thread lookups. */
+  uri?: string;
+  /** Opaque cursor for the next deeper page of this external feed. */
+  cursor?: string | null;
+  externalAttribution?: string;
+}
+
+export interface ExternalFeedQuery {
+  cursor?: string | null;
+  limit?: number;
+  seed?: string | number | null;
+  rotate?: boolean;
 }
 
 export interface PeerTubeFeedResult {
@@ -403,6 +423,7 @@ export interface PeerTubeFeedResult {
   ageTier: AgeTier;
   reason?: "UNDER_13_RESTRICTED";
   cached?: boolean;
+  cursor?: string | null;
 }
 
 export interface BlueskyFeedImage {
@@ -412,14 +433,23 @@ export interface BlueskyFeedImage {
 
 export interface BlueskyFeedItem {
   id: string;
-  source: "bluesky";
+  source: "bluesky" | "atproto_video";
   text: string;
   createdAt: string;
   /** Direct https://bsky.app/profile/<handle>/post/<rkey> link. */
   url: string;
   externalUrl: string;
+  originalUrl?: string;
   images: BlueskyFeedImage[];
   thumbnailUrl: string | null;
+  /** HTTPS HLS/MP4 playlist for AT Protocol video posts. */
+  playlistUrl?: string | null;
+  video?: {
+    playlistUrl: string;
+    thumbnailUrl: string | null;
+    width: number | null;
+    height: number | null;
+  } | null;
   likes: number;
   replies: number;
   reposts: number;
@@ -439,10 +469,11 @@ export interface BlueskyFeedItem {
 export interface BlueskyFeedResult {
   items: BlueskyFeedItem[];
   total: number;
-  source: "bluesky";
+  source: "bluesky" | "atproto_video";
   ageTier: AgeTier;
   reason?: "UNDER_13_RESTRICTED";
   cached?: boolean;
+  cursor?: string | null;
 }
 
 export interface ReelComment {
@@ -496,9 +527,19 @@ export async function fetchReels(topic?: string, guestId?: string) {
   return request<ReelsFeedResult>(`/reels${query}`, { headers });
 }
 
+function externalFeedQueryString(options: ExternalFeedQuery = {}): string {
+  const params = new URLSearchParams();
+  if (options.cursor) params.set("cursor", String(options.cursor));
+  if (typeof options.limit === "number" && Number.isFinite(options.limit)) params.set("limit", String(Math.round(options.limit)));
+  if (options.seed !== null && options.seed !== undefined && String(options.seed).trim()) params.set("seed", String(options.seed));
+  if (options.rotate === true) params.set("rotate", "true");
+  const query = params.toString();
+  return query ? `?${query}` : "";
+}
+
 /** Server-filtered PeerTube source for Reels/Home (authenticated; per-age-tier safe cache). */
-export async function fetchPeerTubeFeed() {
-  return request<PeerTubeFeedResult>("/feed/peertube");
+export async function fetchPeerTubeFeed(options: ExternalFeedQuery = {}) {
+  return request<PeerTubeFeedResult>(`/feed/peertube${externalFeedQueryString(options)}`);
 }
 
 export async function reportPeerTubeVideo(input: { videoId: string; instance: string; reason?: string }) {
@@ -509,8 +550,13 @@ export async function reportPeerTubeVideo(input: { videoId: string; instance: st
 }
 
 /** Server-filtered public Bluesky source for Home (authenticated; strict global safety cache). */
-export async function fetchBlueskyFeed() {
-  return request<BlueskyFeedResult>("/feed/bluesky");
+export async function fetchBlueskyFeed(options: ExternalFeedQuery = {}) {
+  return request<BlueskyFeedResult>(`/feed/bluesky${externalFeedQueryString(options)}`);
+}
+
+/** Server-filtered AT Protocol / Skylight video feed (authenticated; rotating cursor + seed). */
+export async function fetchAtprotoVideoFeed(options: ExternalFeedQuery = {}) {
+  return request<BlueskyFeedResult>(`/feed/atproto-video${externalFeedQueryString(options)}`);
 }
 
 export async function reportBlueskyPost(input: { id: string; url?: string; reason?: string }) {
@@ -695,58 +741,94 @@ async function removeStoredValue(key: string): Promise<void> {
 }
 
 /**
- * Rehydrates the saved Vyzu session. Web keeps tokens in browser storage so a
- * refresh/restart keeps the user signed in; native uses SecureStore. Returns
- * true when any token was restored.
+ * Rehydrates the saved Vyzu session from the AES-GCM encrypted local vault
+ * (never from plaintext localStorage). Legacy plaintext token keys left by
+ * older builds are scrubbed as soon as a restore runs. Returns true when a
+ * stored access + refresh token pair was restored.
  */
 export async function restoreTokens(): Promise<boolean> {
-  [accessToken, refreshToken, sessionUserId] = await Promise.all([
-    readStoredValue(ACCESS_TOKEN_KEY),
-    readStoredValue(REFRESH_TOKEN_KEY),
-    readStoredValue(SESSION_USER_ID_KEY)
+  await Promise.all([
+    removeStoredValue(LEGACY_ACCESS_TOKEN_KEY),
+    removeStoredValue(LEGACY_REFRESH_TOKEN_KEY),
+    removeStoredValue(LEGACY_SESSION_USER_ID_KEY)
   ]);
-  return Boolean(accessToken || refreshToken);
+  const session = await readVaultAuthSession().catch(() => null);
+  accessToken = session?.accessToken ?? null;
+  refreshToken = session?.refreshToken ?? null;
+  sessionUserId = session?.profile?.id ?? null;
+  return Boolean(accessToken && refreshToken);
 }
 
-export async function storeTokens(auth: Pick<AuthResult, "accessToken" | "refreshToken"> & { user?: Pick<UserProfile, "id"> }) {
+export async function storeTokens(
+  auth: Pick<AuthResult, "accessToken" | "refreshToken"> & { user?: UserProfile }
+) {
   sessionEpoch += 1;
   accessToken = auth.accessToken;
   refreshToken = auth.refreshToken;
   if (auth.user?.id) sessionUserId = auth.user.id;
-  await Promise.all([
-    writeStoredValue(ACCESS_TOKEN_KEY, auth.accessToken),
-    writeStoredValue(REFRESH_TOKEN_KEY, auth.refreshToken),
-    ...(auth.user?.id ? [writeStoredValue(SESSION_USER_ID_KEY, auth.user.id)] : [])
-  ]);
+  const existing = await readActiveVault().catch(() => null);
+  const profile = auth.user ?? existing?.auth?.profile ?? existing?.profile ?? null;
+  if (profile?.id) sessionUserId = profile.id;
+  await saveVaultAuthSession({
+    accessToken: auth.accessToken,
+    refreshToken: auth.refreshToken,
+    profile
+  }).catch(() => undefined);
 }
 
 /** Remembers which account owns the current session for offline-vault checks. */
 export async function rememberSessionUserId(userId: string) {
   sessionUserId = userId;
-  await writeStoredValue(SESSION_USER_ID_KEY, userId);
+  const session = await readVaultAuthSession().catch(() => null);
+  if (session) {
+    await saveVaultAuthSession({ accessToken: session.accessToken, refreshToken: session.refreshToken, profile: session.profile });
+  }
 }
 
 export function getSessionUserId(): string | null {
   return sessionUserId;
 }
 
-export async function clearTokens() {
+/**
+ * Clears tokens from memory and the encrypted vault. Sets the `loggedOut`
+ * flag unless explicitly told otherwise, so the next boot shows Sign In.
+ */
+export async function clearTokens(options: { loggedOut?: boolean } = {}) {
   sessionEpoch += 1;
   accessToken = null;
   refreshToken = null;
   sessionUserId = null;
   refreshInFlight = null;
-  await Promise.all([
-    removeStoredValue(ACCESS_TOKEN_KEY),
-    removeStoredValue(REFRESH_TOKEN_KEY),
-    removeStoredValue(SESSION_USER_ID_KEY)
-  ]);
+  await clearVaultAuthSession({ loggedOut: options.loggedOut !== false }).catch(() => undefined);
+}
+
+/**
+ * Explicit Log Out: revoke the refresh token on the server (best-effort — even
+ * a sleeping server never blocks local sign-out), then wipe every trace of the
+ * session from memory and the encrypted vault.
+ */
+export async function logoutSession(): Promise<void> {
+  const currentRefreshToken = refreshToken;
+  if (currentRefreshToken) {
+    try {
+      await request<{ ok?: boolean }>(
+        "/auth/logout",
+        { method: "POST", body: JSON.stringify({ refreshToken: currentRefreshToken }) },
+        false
+      );
+    } catch {
+      // Network / sleeping-server failures must never keep the user signed in.
+    }
+  }
+  await clearTokens({ loggedOut: true });
 }
 
 /**
  * Rotates the refresh token once even when several requests receive a 401 at
  * the same time. Refresh tokens are single-use on the server, so sharing the
  * in-flight promise prevents parallel requests from revoking each other.
+ * Only a genuine 401 from the refresh endpoint ends the session: network
+ * errors, timeouts, CORS glitches and 502/503/504 leave the vault untouched.
  */
 async function refreshSessionOnce(): Promise<void> {
   if (!refreshInFlight) {
@@ -764,8 +846,9 @@ async function refreshSessionOnce(): Promise<void> {
         if (epochAtStart !== sessionEpoch) return;
         await storeTokens(refreshed);
       } catch (error) {
-        if (epochAtStart === sessionEpoch && error instanceof ApiError && (error.status === 401 || error.status === 403)) {
-          await clearTokens();
+        if (epochAtStart === sessionEpoch && error instanceof ApiError && error.status === 401) {
+          // Genuine revoked/expired session (after /auth/me already 401'd): double-401.
+          await clearTokens({ loggedOut: true });
           emitAuthExpired();
         }
         throw error;
@@ -815,6 +898,7 @@ export async function signIn(email: string, password: string) {
     method: "POST",
     body: JSON.stringify({ email, password })
   }, false);
+  await storeTokens(result);
   await safelyMirror(() => mirrorProfile(result.user));
   return result;
 }
@@ -824,6 +908,7 @@ export async function signUp(input: { username: string; displayName: string; ema
     method: "POST",
     body: JSON.stringify(input)
   }, false);
+  await storeTokens(result);
   await safelyMirror(() => mirrorProfile(result.user));
   return result;
 }
@@ -834,6 +919,7 @@ export async function signInWithSupabaseSession(input: { accessToken: string; na
     method: "POST",
     body: JSON.stringify(input)
   }, false);
+  await storeTokens(result);
   await safelyMirror(() => mirrorProfile(result.user));
   return result;
 }
@@ -865,6 +951,7 @@ export async function verifyPnOtp(input: { pn: string; token: string }) {
     method: "POST",
     body: JSON.stringify({ pn: input.pn, token: input.token })
   }, false);
+  await storeTokens(result);
   await safelyMirror(() => mirrorProfile(result.user));
   return result;
 }

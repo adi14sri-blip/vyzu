@@ -62,16 +62,25 @@ function cleanTags(tags: ReadonlyArray<string> | null | undefined): string[] {
 
 export function tasteItemFromReel(reel: ReelItem): TasteItem {
   const isPeerTube = reel.source === "peertube";
-  const id = isPeerTube ? peerTubeItemKey(reel.externalId, reel.id) ?? reel.id : vyzuItemKey(reel.id) ?? reel.id;
+  const isBluesky = reel.source === "atproto_video";
+  const id = isPeerTube
+    ? peerTubeItemKey(reel.externalId, reel.id) ?? reel.id
+    : isBluesky
+      ? blueskyItemKey(reel.id) ?? reel.id
+      : vyzuItemKey(reel.id) ?? reel.id;
   const creator = isPeerTube
     ? peerTubeAuthorKey(reel.instance, reel.channel?.name ?? reel.channel?.displayName ?? reel.author.username)
-    : vyzuAuthorKey(reel.author.id, reel.author.username);
+    : isBluesky
+      ? blueskyAuthorKey(reel.channel?.name ?? reel.author.username)
+      : vyzuAuthorKey(reel.author.id, reel.author.username);
   const description = [reel.caption, reel.title, reel.descriptionSnippet, reel.description]
     .filter((value): value is string => typeof value === "string" && value.trim().length > 0)
     .join(" ");
   return {
     id,
-    source: reel.source as TasteSource,
+    // AT Protocol videos share the "bluesky" taste source so the existing
+    // 70/30 mix and feed-hygiene keys keep working unchanged.
+    source: (isBluesky ? "bluesky" : reel.source) as TasteSource,
     creator,
     tags: reel.tags,
     title: reel.title ?? reel.caption,
@@ -123,13 +132,15 @@ export function tasteItemFromBluesky(item: BlueskyFeedItem): TasteItem {
 
 export function pointerFromReel(reel: ReelItem, now: number = Date.now()): MediaPointer {
   const isPeerTube = reel.source === "peertube";
+  const isBluesky = reel.source === "atproto_video";
   const externalId = reel.externalId ?? reel.videoId ?? reel.id;
+  const source: MediaPointer["source"] = isBluesky || reel.source === "atproto_video" ? "bluesky" : reel.source;
   return {
     id: reel.id,
-    source: reel.source,
+    source,
     externalId: externalId.length <= 200 ? externalId : reel.id,
     title: cleanTitle(reel.title ?? reel.caption),
-    authorHandle: cleanHandle(isPeerTube ? reel.channel?.name ?? reel.author.username : reel.author.username),
+    authorHandle: cleanHandle(isPeerTube || isBluesky ? reel.channel?.name ?? reel.author.username : reel.author.username),
     thumbnailUrl: reel.thumbnailUrl ?? reel.video?.previewUrl ?? null,
     tags: cleanTags(reel.tags),
     watchedAt: new Date(now).toISOString()

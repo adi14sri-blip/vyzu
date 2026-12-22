@@ -32,13 +32,13 @@ import { ComingNextScreen, MORE_SECTIONS, type MoreSectionDefinition, type MoreS
 import { usePreferences } from "../src/services/preferences";
 import {
   ApiError,
-  clearTokens,
   createComment,
   fetchFeed,
   fetchMe,
   fetchReelComments,
   getSessionUserId,
   isOfflineError,
+  logoutSession,
   rememberSessionUserId,
   restoreTokens,
   storeTokens,
@@ -49,7 +49,7 @@ import {
   type ReelComment,
   type UserProfile
 } from "../src/services/api";
-import { readActiveVault, type MediaPointer, type StoredIdentity } from "../src/services/local-vault";
+import { readActiveVault, readVaultAuthSession, type MediaPointer, type StoredIdentity } from "../src/services/local-vault";
 import { colors, radius, spacing } from "../src/theme/tokens";
 import { webShellStyle, webVerticalScrollStyle } from "../src/theme/web-scroll";
 
@@ -67,6 +67,16 @@ const moreSectionNames = new Set<Tab>(MORE_SECTIONS.map((section) => section.nam
 
 function isMoreTab(value: Tab): value is MoreSectionName {
   return moreSectionNames.has(value);
+}
+
+/** Removes any auth material from the web URL hash after sign-out/expiry. */
+function wipeWebAuthHash() {
+  if (Platform.OS !== "web" || typeof window === "undefined") return;
+  try {
+    window.history.replaceState(null, "", `${window.location.pathname}${window.location.search}`);
+  } catch {
+    // History may be unavailable in embedded webviews; tokens are already wiped.
+  }
 }
 
 /** Overlays the strictly-sanitized vault identity so PN/SN is visible before the server wakes. */
@@ -138,7 +148,9 @@ export default function AppIndex() {
     if ((tab === "Reels" && prefs.hiddenTabs.reels) || (tab === "Hub" && prefs.hiddenTabs.hub)) setTab("Home");
   }, [prefs.hiddenTabs.hub, prefs.hiddenTabs.reels, tab]);
 
+  // Fired only by api.ts after a genuine 401 from BOTH /auth/me and /auth/refresh.
   useEffect(() => subscribeAuthExpired(() => {
+    wipeWebAuthHash();
     setAuthenticated(false);
     setUser(null);
     setOffline(false);
@@ -152,6 +164,8 @@ export default function AppIndex() {
     let active = true;
     let splashTimer: ReturnType<typeof setTimeout> | null = null;
     const startedAt = Date.now();
+    // Neutral splash for first-time visitors; never flashes Sign In before the
+    // encrypted vault has been read.
     const showAuthAfterSplash = () => {
       if (!active || splashTimer) return;
       const remaining = Math.max(0, 1900 - (Date.now() - startedAt));
@@ -159,7 +173,7 @@ export default function AppIndex() {
         if (active) setPhase("auth");
       }, remaining);
     };
-    const finishWithSession = (currentUser: UserProfile, nextOffline: boolean) => {
+    const enterApp = (currentUser: UserProfile, nextOffline: boolean) => {
       if (!active) return;
       if (splashTimer) {
         clearTimeout(splashTimer);
@@ -171,82 +185,67 @@ export default function AppIndex() {
       setTab(nextOffline ? "Inbox" : "Home");
       setPhase("app");
     };
+    const ownsCachedVault = (cachedOwnerId: string | null | undefined) => {
+      const currentUserId = getSessionUserId();
+      return Boolean(cachedOwnerId && (!currentUserId || cachedOwnerId === currentUserId));
+    };
     void (async () => {
       try {
-        // Restore the Vyzu API session for every sign-in method (password,
-        // email OTP, magic link). Firebase users are not required here: the
-        // backend session is the source of truth.
+        // Restore the Vyzu API session from the encrypted vault. `loggedOut`
+        // sessions (explicit Log Out or double-401) return false here.
         const hasTokens = await restoreTokens();
         if (!active) return;
         if (!hasTokens) {
           showAuthAfterSplash();
           return;
         }
-        const ownsCachedVault = (cachedOwnerId: string | null | undefined) => {
-          const currentUserId = getSessionUserId();
-          return Boolean(cachedOwnerId && (!currentUserId || cachedOwnerId === currentUserId));
-        };
-        // Show the encrypted local vault while a sleeping free-tier server
-        // wakes; online identity still comes from the server-validated API.
         const cached = await readActiveVault().catch(() => null);
         const cachedProfile = cached?.profile && ownsCachedVault(cached.ownerId)
           ? withVaultIdentity(cached.profile, cached.identity)
           : null;
-        const mePromise = fetchMe();
-        if (cachedProfile) {
-          const outcome = await Promise.race([
-            mePromise.then((value) => ({ kind: "online" as const, value })),
-            new Promise<{ kind: "cache" }>((resolve) => setTimeout(() => resolve({ kind: "cache" }), 2500))
-          ]).catch((error: unknown) => ({ kind: "error" as const, error }));
+        if (!active) return;
+        // Enter the app immediately with the cached encrypted profile while a
+        // sleeping free-tier server wakes; validation happens in the background.
+        if (cachedProfile) enterApp(cachedProfile, true);
+        let freshUser: UserProfile | null = null;
+        try {
+          const result = await fetchMe();
+          freshUser = result.user;
+        } catch (error) {
           if (!active) return;
-          if (outcome.kind === "online") {
-            finishWithSession(outcome.value.user, false);
-            await rememberSessionUserId(outcome.value.user.id);
+          if (error instanceof ApiError && error.status === 401) {
+            // A genuine double-401 already cleared the vault and fired
+            // subscribeAuthExpired. If the vault session survived (for example
+            // a refreshed token that /auth/me still rejects), keep the user
+            // signed in with the cached profile rather than logging them out.
+            const stillStored = await readVaultAuthSession().catch(() => null);
+            if (!stillStored) return;
+          }
+          // Network error, timeout, CORS glitch or 502/503/504: never log out.
+          if (cachedProfile) {
+            if (active) setOffline(true);
             return;
           }
-          if (outcome.kind === "error") {
-            if (isOfflineError(outcome.error)) {
-              finishWithSession(cachedProfile, true);
-              return;
-            }
-            await clearTokens();
-            showAuthAfterSplash();
-            return;
-          }
-          finishWithSession(cachedProfile, true);
-          void mePromise
-            .then(async ({ user: freshUser }) => {
-              if (!active) return;
-              setUser(freshUser);
-              setOffline(false);
-              await rememberSessionUserId(freshUser.id);
-            })
-            .catch(async (error: unknown) => {
-              if (!active) return;
-              if (error instanceof ApiError && (error.status === 401 || error.status === 403)) {
-                await clearTokens();
-                setAuthenticated(false);
-                setUser(null);
-                setOffline(false);
-                setPosts([]);
-                setPhase("auth");
-              }
-            });
+          enterApp(
+            { id: getSessionUserId() ?? "pending", username: "", displayName: "" },
+            true
+          );
           return;
         }
-        try {
-          const { user: currentUser } = await mePromise;
-          finishWithSession(currentUser, false);
-          await rememberSessionUserId(currentUser.id);
-        } catch {
-          if (!active) return;
-          await clearTokens();
-          showAuthAfterSplash();
+        if (!active || !freshUser) return;
+        const currentUser = freshUser;
+        if (cachedProfile) {
+          setUser(currentUser);
+          setOffline(false);
+          setTab((current) => (current === "Inbox" ? "Home" : current));
+        } else {
+          enterApp(currentUser, false);
         }
+        await rememberSessionUserId(currentUser.id);
       } catch {
-        if (!active) return;
-        await clearTokens();
-        showAuthAfterSplash();
+        // Vault read failures must never sign the user out; fall back to the
+        // neutral auth splash.
+        if (active) showAuthAfterSplash();
       }
     })();
     return () => {
@@ -313,7 +312,11 @@ export default function AppIndex() {
   };
 
   const signOut = async () => {
-    await clearTokens();
+    // Explicit Log Out: best-effort server revoke, then wipe tokens, vault
+    // session and any auth material in the web URL hash. Sets `loggedOut` so
+    // the next boot shows Sign In.
+    await logoutSession();
+    wipeWebAuthHash();
     setAuthenticated(false);
     setUser(null);
     setOffline(false);

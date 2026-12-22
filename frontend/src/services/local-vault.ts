@@ -74,6 +74,72 @@ export interface MediaPointer {
 export const MEDIA_POINTER_SOURCES: readonly MediaPointer["source"][] = ["vyzu", "pixelfed", "peertube", "bluesky", "openweb"];
 export const MAX_WATCHED_POINTERS = 60;
 export const MAX_SAVED_POINTERS = 100;
+
+/**
+ * Encrypted auth session persisted only inside the AES-GCM vault: tokens plus
+ * the safe public profile fields. OTP codes and passwords are never accepted.
+ */
+export interface StoredAuthSession {
+  accessToken: string;
+  refreshToken: string;
+  profile: UserProfile | null;
+  updatedAt: string;
+}
+
+const AUTH_TOKEN_PATTERN = /^[A-Za-z0-9._~+/=-]{16,512}$/;
+
+function sanitizeStoredAuthSession(raw: unknown): StoredAuthSession | null {
+  if (!isRecord(raw)) return null;
+  const accessToken = typeof raw.accessToken === "string" ? raw.accessToken.trim() : "";
+  const refreshToken = typeof raw.refreshToken === "string" ? raw.refreshToken.trim() : "";
+  if (!AUTH_TOKEN_PATTERN.test(accessToken) || !AUTH_TOKEN_PATTERN.test(refreshToken)) return null;
+  const profile = sanitizeProfile(raw.profile);
+  const updatedAtMs = typeof raw.updatedAt === "string" ? Date.parse(raw.updatedAt) : NaN;
+  return {
+    accessToken,
+    refreshToken,
+    profile,
+    updatedAt: Number.isFinite(updatedAtMs) ? new Date(updatedAtMs).toISOString() : new Date().toISOString()
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Seen external IDs ring buffer (tiny IDs only — never media blobs)
+// ---------------------------------------------------------------------------
+
+export const MAX_SEEN_EXTERNAL_IDS = 500;
+const SEEN_EXTERNAL_ID_PATTERN = /^[A-Za-z0-9:._~@/+-]{1,200}$/;
+
+/** Whitelists tiny seen IDs, dedupes and keeps the newest 500 (oldest dropped first). */
+export function sanitizeSeenExternalIds(raw: unknown, limit = MAX_SEEN_EXTERNAL_IDS): string[] {
+  if (!Array.isArray(raw)) return [];
+  const output: string[] = [];
+  const seen = new Set<string>();
+  // Iterate from newest to oldest so duplicates keep their most recent position.
+  for (let index = raw.length - 1; index >= 0; index -= 1) {
+    const entry = raw[index];
+    if (typeof entry !== "string") continue;
+    const id = entry.trim();
+    if (!id || !SEEN_EXTERNAL_ID_PATTERN.test(id) || seen.has(id)) continue;
+    seen.add(id);
+    output.push(id);
+    if (output.length >= limit) break;
+  }
+  return output.reverse();
+}
+
+/** Returns only the IDs that are not already in the seen ring buffer. */
+export function filterUnseenExternalIds<T>(
+  items: readonly T[],
+  seenIds: Iterable<string>,
+  getId: (item: T) => string | null | undefined
+): T[] {
+  const seen = seenIds instanceof Set ? seenIds : new Set(seenIds);
+  return items.filter((item) => {
+    const id = getId(item);
+    return !id || !seen.has(id);
+  });
+}
 const MEDIA_POINTER_ID_PATTERN = /^[A-Za-z0-9:._~@/+-]{1,200}$/;
 const MEDIA_POINTER_TAG_PATTERN = /^[\p{L}\p{N}_-]{1,32}$/u;
 
@@ -141,6 +207,12 @@ export interface VaultSnapshot {
   watchedPointers: MediaPointer[];
   /** Saved video pointers — tiny metadata only, never media bytes. */
   savedPointers: MediaPointer[];
+  /** Compact ring buffer (max 500) of external item IDs already shown/opened. */
+  seenExternalIds: string[];
+  /** Encrypted auth session (access + refresh tokens + safe profile). Never OTPs/passwords. */
+  auth: StoredAuthSession | null;
+  /** True only after an explicit Log Out or a genuine double-401 session expiry. */
+  loggedOut: boolean;
 }
 
 export interface VyzuBackupFile {
@@ -726,7 +798,10 @@ function sanitizeSnapshot(raw: unknown): VaultSnapshot | null {
     bookmarks,
     taste: sanitizeTasteState(raw.taste),
     watchedPointers: sanitizeMediaPointers(raw.watchedPointers, MAX_WATCHED_POINTERS),
-    savedPointers: sanitizeMediaPointers(raw.savedPointers, MAX_SAVED_POINTERS)
+    savedPointers: sanitizeMediaPointers(raw.savedPointers, MAX_SAVED_POINTERS),
+    seenExternalIds: sanitizeSeenExternalIds(raw.seenExternalIds),
+    auth: sanitizeStoredAuthSession(raw.auth),
+    loggedOut: raw.loggedOut === true
   };
 }
 
@@ -748,6 +823,9 @@ export function emptyVaultSnapshot(patch: Partial<VaultSnapshot> = {}): VaultSna
     taste: emptyTasteState(),
     watchedPointers: [],
     savedPointers: [],
+    seenExternalIds: [],
+    auth: null,
+    loggedOut: false,
     ...patch
   };
 }
@@ -850,9 +928,103 @@ export async function mirrorProfile(profile: UserProfile): Promise<void> {
       ownerId: profile.id,
       firebaseUid: sameOwner && current ? current.firebaseUid : base.firebaseUid,
       profile: mergedProfile,
-      identity
+      identity,
+      auth: base.auth ? { ...base.auth, profile: mergedProfile } : base.auth
     };
   });
+}
+
+// ---------------------------------------------------------------------------
+// Encrypted auth session + seen ring buffer
+// ---------------------------------------------------------------------------
+
+/** Reads the encrypted auth session from the vault (null if absent/logged out). */
+export async function readVaultAuthSession(): Promise<StoredAuthSession | null> {
+  const snapshot = await readActiveVault();
+  if (!snapshot || snapshot.loggedOut) return null;
+  return snapshot.auth;
+}
+
+/** Persists the encrypted auth session + safe profile inside the vault. */
+export async function saveVaultAuthSession(input: {
+  accessToken: string;
+  refreshToken: string;
+  profile?: UserProfile | null;
+}): Promise<StoredAuthSession | null> {
+  let saved: StoredAuthSession | null = null;
+  await mutateSnapshot(async (current) => {
+    const incoming = sanitizeProfile(input.profile ?? null);
+    const existingProfile = current?.auth?.profile ?? current?.profile ?? null;
+    const sameOwner = Boolean(incoming?.id && current?.ownerId && incoming.id === current.ownerId);
+    const profile = incoming ?? (sameOwner ? existingProfile : null);
+    const candidate = sanitizeStoredAuthSession({
+      accessToken: input.accessToken,
+      refreshToken: input.refreshToken,
+      profile,
+      updatedAt: new Date().toISOString()
+    });
+    if (!candidate) {
+      return current ?? emptyVaultSnapshot();
+    }
+    saved = candidate;
+    const base = current ?? emptyVaultSnapshot();
+    const mergedProfile = profile ?? (sameOwner ? base.profile : null);
+    const identity = mergedProfile ? identityFromProfile(mergedProfile) ?? (sameOwner ? base.identity : null) : base.identity;
+    return {
+      ...base,
+      ownerId: mergedProfile?.id ?? base.ownerId,
+      profile: mergedProfile,
+      identity,
+      auth: { ...candidate, profile: mergedProfile },
+      loggedOut: false
+    };
+  });
+  return saved;
+}
+
+/** Clears tokens from the encrypted vault and sets the loggedOut flag. */
+export async function clearVaultAuthSession(options: { loggedOut?: boolean } = {}): Promise<void> {
+  await mutateSnapshot((current) => {
+    const base = current ?? emptyVaultSnapshot();
+    return {
+      ...base,
+      auth: null,
+      loggedOut: options.loggedOut !== false
+    };
+  });
+}
+
+/** Marks a new sign-in as active so boot no longer treats the user as logged out. */
+export async function setVaultLoggedOut(loggedOut: boolean): Promise<void> {
+  await mutateSnapshot((current) => {
+    const base = current ?? emptyVaultSnapshot();
+    return { ...base, loggedOut };
+  });
+}
+
+export async function isVaultLoggedOut(): Promise<boolean> {
+  const snapshot = await readActiveVault();
+  return snapshot?.loggedOut === true;
+}
+
+/** Records external item IDs as seen (ring buffer capped at 500 tiny strings). */
+export async function markExternalIdsSeen(ids: readonly string[]): Promise<string[]> {
+  const clean = sanitizeSeenExternalIds(ids);
+  if (clean.length === 0) {
+    const snapshot = await readActiveVault();
+    return snapshot?.seenExternalIds ?? [];
+  }
+  let nextSeen: string[] = [];
+  await mutateSnapshot((current) => {
+    const base = current ?? emptyVaultSnapshot();
+    const incoming = new Set(clean);
+    // Drop older occurrences of the incoming IDs, then append them at the
+    // newest end; sanitize dedupes and caps the ring buffer at 500 entries.
+    const withoutIncoming = base.seenExternalIds.filter((id) => !incoming.has(id));
+    nextSeen = sanitizeSeenExternalIds([...withoutIncoming, ...clean]);
+    return { ...base, seenExternalIds: nextSeen };
+  });
+  return nextSeen;
 }
 
 /** Associates the vault with the Firebase-verified local account (offline gate only). */
@@ -1036,7 +1208,9 @@ export async function createVyzuBackup(snapshot: VaultSnapshot, passphrase: stri
   const salt = randomBytes(16);
   const iv = randomBytes(12);
   const key = await deriveBackupKey(passphrase, salt);
-  const plaintext = new TextEncoder().encode(JSON.stringify(snapshot));
+  // Auth tokens and the loggedOut flag are device-local and never exported.
+  const exportable: VaultSnapshot = { ...snapshot, auth: null, loggedOut: false };
+  const plaintext = new TextEncoder().encode(JSON.stringify(exportable));
   const ciphertext = await getSubtle().encrypt({ name: "AES-GCM", iv }, key, plaintext);
   const backup: VyzuBackupFile = {
     format: VYZU_BACKUP_FORMAT,
@@ -1121,6 +1295,9 @@ export async function applyRestoredVault(snapshot: VaultSnapshot): Promise<Vault
     const restored: VaultSnapshot = {
       ...sanitized,
       updatedAt: new Date().toISOString(),
+      // Imported files never carry or restore device auth tokens.
+      auth: null,
+      loggedOut: false,
       // Imported files cannot assert a Firebase identity; keep only the
       // already-verified local binding when it belongs to the same owner.
       firebaseUid: current && current.ownerId === sanitized.ownerId ? current.firebaseUid : null

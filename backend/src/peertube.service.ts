@@ -507,6 +507,30 @@ export function normalizePeerTubeVideo(
   };
 }
 
+function normalizeSeedValue(seed: string | number): number {
+  if (typeof seed === "number" && Number.isFinite(seed)) return Math.abs(Math.floor(seed)) >>> 0;
+  const value = String(seed).trim();
+  if (/^\d{1,12}$/.test(value)) return Number(value) >>> 0;
+  let hash = 2166136261;
+  for (let index = 0; index < value.length; index += 1) {
+    hash ^= value.charCodeAt(index);
+    hash = Math.imul(hash, 16777619);
+  }
+  return hash >>> 0;
+}
+
+function rotatePool<T>(items: readonly T[], seed: number): T[] {
+  if (items.length <= 1) return [...items];
+  const offset = ((seed % items.length) + items.length) % items.length;
+  return [...items.slice(offset), ...items.slice(0, offset)];
+}
+
+function parsePeerTubeStart(raw: string | number | null | undefined): number {
+  const value = typeof raw === "number" ? raw : typeof raw === "string" ? Number(raw.trim()) : NaN;
+  if (!Number.isFinite(value) || value < 0) return 0;
+  return Math.min(100_000, Math.floor(value));
+}
+
 export interface PeerTubeFeedResult {
   items: PeerTubeFeedItem[];
   total: number;
@@ -514,6 +538,8 @@ export interface PeerTubeFeedResult {
   ageTier: AgeTier;
   reason?: "UNDER_13_RESTRICTED";
   cached?: boolean;
+  /** Numeric offset string for the next deeper page. */
+  cursor: string | null;
 }
 
 export interface GetPeerTubeFeedOptions {
@@ -522,10 +548,14 @@ export interface GetPeerTubeFeedOptions {
   instances?: readonly string[];
   keywords?: readonly string[];
   cache?: boolean;
+  cursor?: string | number | null;
+  limit?: number;
+  seed?: string | number | null;
+  rotate?: boolean;
 }
 
-function cacheKey(ageTier: AgeTier): string {
-  return `vyzu:peertube:feed:v2:${ageTier}`;
+function cacheKey(ageTier: AgeTier, start: number): string {
+  return `vyzu:peertube:feed:v3:${ageTier}:${start}`;
 }
 
 /**
@@ -564,8 +594,7 @@ function sanitizeCachedPeerTubeItems(raw: unknown, allowedOrigins: ReadonlySet<s
   return safeItems;
 }
 
-async function readCache(ageTier: AgeTier, allowedOrigins: ReadonlySet<string>): Promise<PeerTubeFeedItem[] | null> {
-  const key = cacheKey(ageTier);
+async function readCache(key: string, allowedOrigins: ReadonlySet<string>): Promise<PeerTubeFeedItem[] | null> {
   try {
     const raw = await redis.get(key);
     if (raw) {
@@ -587,8 +616,7 @@ async function readCache(ageTier: AgeTier, allowedOrigins: ReadonlySet<string>):
   return null;
 }
 
-async function writeCache(ageTier: AgeTier, items: PeerTubeFeedItem[]): Promise<void> {
-  const key = cacheKey(ageTier);
+async function writeCache(key: string, items: PeerTubeFeedItem[]): Promise<void> {
   memoryCache.set(key, { expiresAt: Date.now() + PEERTUBE_CACHE_TTL_SECONDS * 1000, items });
   try {
     await redis.set(key, JSON.stringify(items), "EX", PEERTUBE_CACHE_TTL_SECONDS);
@@ -602,12 +630,15 @@ async function fetchInstanceVideos(
   ageTier: AgeTier,
   keywords: readonly string[],
   allowedOrigins: ReadonlySet<string>,
-  fetchImpl: typeof fetch
+  fetchImpl: typeof fetch,
+  start = 0,
+  count = PEERTUBE_PAGE_SIZE
 ): Promise<PeerTubeFeedItem[]> {
   const url = new URL("/api/v1/videos", origin);
   url.searchParams.set("nsfw", "false");
   url.searchParams.set("sort", "-publishedAt");
-  url.searchParams.set("count", String(PEERTUBE_PAGE_SIZE));
+  url.searchParams.set("count", String(count));
+  if (start > 0) url.searchParams.set("start", String(start));
 
   const response = await fetchImpl(url.toString(), {
     headers: {
@@ -637,7 +668,7 @@ async function fetchInstanceVideos(
 export async function getPeerTubeFeed(options: GetPeerTubeFeedOptions): Promise<PeerTubeFeedResult> {
   const { ageTier } = options;
   if (ageTier === "UNDER_13") {
-    return { items: [], total: 0, source: "peertube", ageTier, reason: "UNDER_13_RESTRICTED" };
+    return { items: [], total: 0, source: "peertube", ageTier, reason: "UNDER_13_RESTRICTED", cursor: null };
   }
 
   const instances = (options.instances ?? getPeerTubeInstances())
@@ -645,37 +676,55 @@ export async function getPeerTubeFeed(options: GetPeerTubeFeedOptions): Promise<
     .flat()
     .filter((origin, index, all) => all.indexOf(origin) === index);
   const allowedOrigins = new Set(instances);
+  const start = parsePeerTubeStart(options.cursor);
+  const rawLimit = typeof options.limit === "number" && Number.isFinite(options.limit) ? Math.round(options.limit) : PEERTUBE_MAX_FEED_ITEMS;
+  const limit = Math.min(PEERTUBE_MAX_FEED_ITEMS, Math.max(1, rawLimit));
+  const seed = options.seed == null ? null : normalizeSeedValue(options.seed);
+  const rotate = options.rotate === true || seed !== null;
+  const key = cacheKey(ageTier, start);
+  const nextCursor = String(start + PEERTUBE_PAGE_SIZE);
 
   const useCache = options.cache !== false;
-  if (useCache) {
-    const cached = await readCache(ageTier, allowedOrigins);
-    if (cached) {
-      return { items: cached, total: cached.length, source: "peertube", ageTier, cached: true };
+  let pool: PeerTubeFeedItem[];
+  let cachedHit = false;
+  const cached = useCache ? await readCache(key, allowedOrigins) : null;
+  if (cached) {
+    pool = cached;
+    cachedHit = true;
+  } else {
+    const keywords = options.keywords ?? getPeerTubeBlockedKeywords();
+    const fetchImpl = options.fetchImpl ?? fetch;
+    const orderedInstances = rotate && seed !== null ? rotatePool(instances, seed) : instances;
+
+    let anySuccess = false;
+    const settled = await Promise.allSettled(orderedInstances.map(async (origin) => {
+      const items = await fetchInstanceVideos(origin, ageTier, keywords, allowedOrigins, fetchImpl, start, PEERTUBE_PAGE_SIZE);
+      anySuccess = true;
+      return items;
+    }));
+
+    const deduped = new Map<string, PeerTubeFeedItem>();
+    for (const result of settled) {
+      if (result.status !== "fulfilled") continue;
+      for (const item of result.value) {
+        if (!deduped.has(item.id)) deduped.set(item.id, item);
+      }
     }
+    pool = [...deduped.values()]
+      .sort((left, right) => Date.parse(right.createdAt) - Date.parse(left.createdAt))
+      .slice(0, PEERTUBE_MAX_FEED_ITEMS);
+
+    if (useCache && anySuccess) await writeCache(key, pool);
   }
 
-  const keywords = options.keywords ?? getPeerTubeBlockedKeywords();
-  const fetchImpl = options.fetchImpl ?? fetch;
-
-  let anySuccess = false;
-  const settled = await Promise.allSettled(instances.map(async (origin) => {
-    const items = await fetchInstanceVideos(origin, ageTier, keywords, allowedOrigins, fetchImpl);
-    anySuccess = true;
-    return items;
-  }));
-
-  const deduped = new Map<string, PeerTubeFeedItem>();
-  for (const result of settled) {
-    if (result.status !== "fulfilled") continue;
-    for (const item of result.value) {
-      if (!deduped.has(item.id)) deduped.set(item.id, item);
-    }
-  }
-  const items = [...deduped.values()]
-    .sort((left, right) => Date.parse(right.createdAt) - Date.parse(left.createdAt))
-    .slice(0, PEERTUBE_MAX_FEED_ITEMS);
-
-  if (useCache && anySuccess) await writeCache(ageTier, items);
-
-  return { items, total: items.length, source: "peertube", ageTier };
+  const rotated = rotate && seed !== null ? rotatePool(pool, seed) : pool;
+  const items = rotated.slice(0, limit);
+  return {
+    items,
+    total: items.length,
+    source: "peertube",
+    ageTier,
+    cursor: nextCursor,
+    ...(cachedHit ? { cached: true } : {})
+  };
 }

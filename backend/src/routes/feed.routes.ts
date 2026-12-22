@@ -5,7 +5,7 @@ import { getAuthenticatedUser } from "../auth";
 import { prisma } from "../db";
 import { HttpError } from "../errors";
 import { rankFeed } from "../feed.service";
-import { getBlueskyFeed } from "../bluesky.service";
+import { getAtprotoVideoFeed, getBlueskyFeed } from "../bluesky.service";
 import { getPeerTubeFeed } from "../peertube.service";
 import { getPixabayFeed } from "../pixabay.service";
 import { redisRateLimit } from "../rate-limit";
@@ -15,8 +15,27 @@ export const feedRouter = Router();
 const peerTubeFeedLimiter = redisRateLimit({ windowMs: 60_000, limit: 60, namespace: "peertube-feed" });
 const peerTubeReportLimiter = redisRateLimit({ windowMs: 10 * 60_000, limit: 40, namespace: "peertube-report" });
 const blueskyFeedLimiter = redisRateLimit({ windowMs: 60_000, limit: 60, namespace: "bluesky-feed" });
+const atprotoVideoFeedLimiter = redisRateLimit({ windowMs: 60_000, limit: 60, namespace: "atproto-video-feed" });
 const pixabayFeedLimiter = redisRateLimit({ windowMs: 60_000, limit: 60, namespace: "pixabay-feed" });
 const externalReportLimiter = redisRateLimit({ windowMs: 10 * 60_000, limit: 40, namespace: "external-report" });
+
+/** Shared rotating pagination params for external feeds: cursor, limit, seed, rotate. */
+const externalFeedQuerySchema = z.object({
+  cursor: z.string().trim().min(1).max(256).optional(),
+  limit: z.coerce.number().int().min(1).max(60).optional(),
+  seed: z.union([z.string().trim().min(1).max(64), z.coerce.number().finite()]).optional(),
+  rotate: z.enum(["true", "1", "false", "0"]).optional()
+});
+
+function externalFeedParams(query: unknown) {
+  const parsed = externalFeedQuerySchema.parse(query);
+  return {
+    ...(parsed.cursor ? { cursor: parsed.cursor } : {}),
+    ...(parsed.limit !== undefined ? { limit: parsed.limit } : {}),
+    ...(parsed.seed !== undefined ? { seed: parsed.seed } : {}),
+    ...(parsed.rotate === "true" || parsed.rotate === "1" ? { rotate: true } : {})
+  };
+}
 
 /** GET /v1/feed/peertube — authenticated, server-filtered PeerTube feed. */
 feedRouter.get("/peertube", peerTubeFeedLimiter, async (request, response) => {
@@ -26,7 +45,7 @@ feedRouter.get("/peertube", peerTubeFeedLimiter, async (request, response) => {
     select: { ageTier: true }
   });
   if (!account) throw new HttpError(401, "User account is unavailable");
-  const feed = await getPeerTubeFeed({ ageTier: account.ageTier });
+  const feed = await getPeerTubeFeed({ ageTier: account.ageTier, ...externalFeedParams(request.query) });
   response.json(feed);
 });
 
@@ -38,7 +57,19 @@ feedRouter.get("/bluesky", blueskyFeedLimiter, async (request, response) => {
     select: { ageTier: true }
   });
   if (!account) throw new HttpError(401, "User account is unavailable");
-  const feed = await getBlueskyFeed({ ageTier: account.ageTier });
+  const feed = await getBlueskyFeed({ ageTier: account.ageTier, ...externalFeedParams(request.query) });
+  response.json(feed);
+});
+
+/** GET /v1/feed/atproto-video — authenticated, server-filtered AT Protocol / Skylight video feed. */
+feedRouter.get("/atproto-video", atprotoVideoFeedLimiter, async (request, response) => {
+  const user = getAuthenticatedUser(request);
+  const account = await prisma.user.findFirst({
+    where: { id: user.id, deletedAt: null },
+    select: { ageTier: true }
+  });
+  if (!account) throw new HttpError(401, "User account is unavailable");
+  const feed = await getAtprotoVideoFeed({ ageTier: account.ageTier, ...externalFeedParams(request.query) });
   response.json(feed);
 });
 

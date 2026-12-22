@@ -37,6 +37,8 @@ const envSchema = z.object({
   PEERTUBE_BLOCKED_KEYWORDS: optionalEnvString,
   // Curated safe public Bluesky handles (comma-separated, without @). Safe defaults apply when unset.
   BLUESKY_SAFE_HANDLES: optionalEnvString,
+  // Optional comma-separated public AT Protocol video feed generator URIs (app.bsky.feed.generator).
+  ATPROTO_VIDEO_FEEDS: optionalEnvString,
   // Optional Pixabay API key. When unset, GET /v1/feed/pixabay returns { configured: false }.
   PIXABAY_API_KEY: optionalEnvString,
   // Discord application credentials for the Interactions endpoint and OAuth2.

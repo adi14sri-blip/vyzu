@@ -35,6 +35,7 @@ import { FeedModeToggle, MoodFilterBar, TasteReasonChip } from "./FeedControls";
 import { LiveRoomsSheet } from "./LiveRoomsSheet";
 import { ReelCommentsSheet, paletteFor } from "./ReelCommentsSheet";
 import { PeerTubePlayer } from "./PeerTubePlayer";
+import { AtprotoVideoPlayer } from "./AtprotoVideoPlayer";
 import { ReelPlayer } from "./ReelPlayer";
 import { MotionSystem } from "../motion/MotionSystem";
 import type { ExternalCommentsSheetProps } from "./ExternalCommentsSheet";
@@ -43,6 +44,7 @@ import {
   bookmarkExternalItem,
   createComment,
   fetchExternalInteractionBatch,
+  fetchAtprotoVideoFeed,
   fetchPeerTubeFeed,
   fetchReelComments,
   fetchReels,
@@ -50,12 +52,15 @@ import {
   getApiOrigin,
   getFeedHygiene,
   getGuestReelId,
+  getReportedBlueskyIds,
   getReportedPeerTubeIds,
   getStoredAccessToken,
   likeExternalItem,
   recordReelView,
   removeReaction,
+  rememberReportedBlueskyId,
   rememberReportedPeerTubeId,
+  reportBlueskyPost,
   reportPeerTubeVideo,
   saveFeedHygiene,
   saveReel,
@@ -72,6 +77,8 @@ import {
 } from "../services/api";
 import {
   EMPTY_FEED_HYGIENE,
+  blueskyAuthorKey,
+  blueskyItemKey,
   filterFeedHygiene,
   peerTubeAuthorKey,
   peerTubeItemKey,
@@ -80,7 +87,19 @@ import {
   vyzuItemKey,
   type FeedHygieneState
 } from "../services/feed-hygiene";
-import { readActiveVault, subscribeVault, type VaultSnapshot } from "../services/local-vault";
+import {
+  markExternalIdsSeen,
+  readActiveVault,
+  sanitizeSeenExternalIds,
+  subscribeVault,
+  type VaultSnapshot
+} from "../services/local-vault";
+import {
+  atprotoItemToReel,
+  makeFeedSeed,
+  mergeUniqueById,
+  shouldLoadNextCursor
+} from "../services/external-feed";
 import { usePreferences, type FeedMode } from "../services/preferences";
 import {
   emptyTasteState,
@@ -118,6 +137,16 @@ function formatCount(value: number) {
   if (value >= 1_000_000) return `${(value / 1_000_000).toFixed(value >= 10_000_000 ? 0 : 1)}M`;
   if (value >= 1_000) return `${(value / 1_000).toFixed(value >= 10_000 ? 0 : 1)}K`;
   return String(value);
+}
+
+/** PeerTube and AT Protocol videos share the external interaction lifecycle. */
+function isExternalReel(item: ReelItem | null | undefined): boolean {
+  return item?.source === "peertube" || item?.source === "atproto_video";
+}
+
+/** External interaction namespace for a Reel (AT Protocol maps to Bluesky). */
+function externalSlugFor(item: ReelItem): "peertube" | "bluesky" {
+  return item.source === "peertube" ? "peertube" : "bluesky";
 }
 
 export function ReelsScreen({
@@ -180,6 +209,22 @@ export function ReelsScreen({
   const [playingPeerId, setPlayingPeerId] = useState<string | null>(null);
   const [peerInteractions, setPeerInteractions] = useState<Record<string, ExternalInteractionSummary>>({});
   const peerInteractionsRef = useRef<Record<string, ExternalInteractionSummary>>({});
+  /** Compact seen-ID ring buffer (max 500 tiny ids) mirrored from the vault. */
+  const [seenIds, setSeenIds] = useState<string[]>([]);
+  const seenIdsRef = useRef<string[]>([]);
+  /**
+   * Frozen copy of seen IDs taken when the feed batch loaded. Live mark-seen
+   * updates must never reorder the currently open reel, so ordering only
+   * changes on the next load/rotation.
+   */
+  const [seenSnapshot, setSeenSnapshot] = useState<string[]>([]);
+  const externalSeedRef = useRef("");
+  const externalCursorsRef = useRef<{ peertube: string | null; atproto: string | null }>({
+    peertube: null,
+    atproto: null
+  });
+  const [rotation, setRotation] = useState(0);
+  const [loadingOlder, setLoadingOlder] = useState<"peertube" | "atproto" | null>(null);
   const [externalCommentsTarget, setExternalCommentsTarget] = useState<ReelItem | null>(null);
   const [reportingId, setReportingId] = useState<string | null>(null);
   const [webStageHeight, setWebStageHeight] = useState(0);
@@ -225,6 +270,8 @@ export function ReelsScreen({
     const applySnapshot = (snapshot: VaultSnapshot | null) => {
       if (!active || !snapshot) return;
       setTaste(snapshot.taste);
+      setSeenIds(snapshot.seenExternalIds);
+      seenIdsRef.current = snapshot.seenExternalIds;
     };
     void readActiveVault().then(applySnapshot).catch(() => undefined);
     const unsubscribe = subscribeVault((event) => applySnapshot(event.snapshot));
@@ -255,13 +302,28 @@ export function ReelsScreen({
     });
   }, []);
 
+  /**
+   * Marks external item IDs as seen. The in-memory ring buffer updates
+   * immediately while only the compact ID list is persisted in the encrypted
+   * vault (never any media or captions).
+   */
+  const markSeen = useCallback((ids: readonly string[]) => {
+    const clean = ids.filter((id): id is string => typeof id === "string" && id.trim().length > 0);
+    if (!clean.length) return;
+    const merged = sanitizeSeenExternalIds([...seenIdsRef.current, ...clean]);
+    seenIdsRef.current = merged;
+    setSeenIds(merged);
+    void markExternalIdsSeen(clean).catch(() => undefined);
+  }, []);
+
   // Open/Play +2 (deduped per session) and a tiny encrypted Watched pointer.
   const noteReelOpen = useCallback((target: ReelItem) => {
+    if (isExternalReel(target)) markSeen([target.id]);
     if (openedReelsRef.current.has(target.id)) return;
     openedReelsRef.current.add(target.id);
     signalTaste("open", tasteItemFromReel(target));
     void rememberWatchedReel(target).catch(() => undefined);
-  }, [signalTaste]);
+  }, [markSeen, signalTaste]);
 
   // Quick skip -4: swiping away before a reel has had a chance to be watched.
   const noteSkipIfQuick = useCallback(() => {
@@ -283,10 +345,16 @@ export function ReelsScreen({
       authorKeys: [
         item.source === "peertube"
           ? peerTubeAuthorKey(item.instance, item.channel?.name ?? item.channel?.displayName ?? item.author?.username)
-          : vyzuAuthorKey(item.author.id, item.author.username)
+          : item.source === "atproto_video"
+            ? blueskyAuthorKey(item.channel?.name ?? item.author?.username)
+            : vyzuAuthorKey(item.author.id, item.author.username)
       ],
       itemKeys: [
-        item.source === "peertube" ? peerTubeItemKey(item.externalId, item.id) : vyzuItemKey(item.id)
+        item.source === "peertube"
+          ? peerTubeItemKey(item.externalId, item.id)
+          : item.source === "atproto_video"
+            ? blueskyItemKey(item.externalId ?? item.id)
+            : vyzuItemKey(item.id)
       ]
     }));
     return rankTasteItems(
@@ -295,17 +363,34 @@ export function ReelsScreen({
       { mode: feedMode, mood, viewerTier }
     );
   }, [reels, hygiene, taste, feedMode, mood, viewerTier]);
-  const orderedReels = useMemo(() => rankedReels.map((entry) => entry.item.reel), [rankedReels]);
+  // Already-seen external videos are strictly pushed to the bottom of the
+  // ranked order (never removed mid-session, so the open reel cannot jump).
+  const orderedReels = useMemo(() => {
+    const ranked = rankedReels.map((entry) => entry.item.reel);
+    if (seenSnapshot.length === 0) return ranked;
+    const seenSet = new Set(seenSnapshot);
+    const unseen = ranked.filter((item) => !seenSet.has(item.id));
+    const seen = ranked.filter((item) => seenSet.has(item.id));
+    return [...unseen, ...seen];
+  }, [rankedReels, seenSnapshot]);
+  // "You're caught up" when every external video in the batch has been seen
+  // and the backend has no deeper cursor left to auto-page through.
+  const allExternalSeen = useMemo(() => {
+    const external = reels.filter(isExternalReel);
+    if (external.length === 0) return false;
+    const seenSet = new Set(seenSnapshot);
+    return external.every((item) => seenSet.has(item.id));
+  }, [reels, seenSnapshot]);
   const orderedIdsKey = useMemo(() => orderedReels.map((item) => item.id).join("|"), [orderedReels]);
   const reel = orderedReels[index] ?? null;
   const currentReason = feedMode === "forYou" && reel
     ? rankedReels.find((entry) => entry.item.reel.id === reel.id)?.score.reason ?? null
     : null;
-  const peerReelSummary = reel?.source === "peertube" ? peerInteractions[reel.id] : undefined;
-  const reelLiked = reel ? (reel.source === "peertube" ? peerReelSummary?.likedByMe ?? false : reel.liked) : false;
-  const reelSaved = reel ? (reel.source === "peertube" ? peerReelSummary?.bookmarkedByMe ?? false : reel.saved) : false;
-  const reelLikeCount = reel ? reel.likes + (peerReelSummary?.vyzuLikesCount ?? 0) : 0;
-  const reelCommentCount = reel ? reel.comments + (peerReelSummary?.commentsCount ?? 0) : 0;
+  const externalReelSummary = isExternalReel(reel) ? peerInteractions[reel?.id ?? ""] : undefined;
+  const reelLiked = reel ? (isExternalReel(reel) ? externalReelSummary?.likedByMe ?? false : reel.liked) : false;
+  const reelSaved = reel ? (isExternalReel(reel) ? externalReelSummary?.bookmarkedByMe ?? false : reel.saved) : false;
+  const reelLikeCount = reel ? reel.likes + (externalReelSummary?.vyzuLikesCount ?? 0) : 0;
+  const reelCommentCount = reel ? reel.comments + (externalReelSummary?.commentsCount ?? 0) : 0;
   const ownReels = reels.filter((item) => item.author.isSelf).length;
   const playerHeight = Math.min(height - 150, 840);
   const stageHeight = Math.max(webStageHeight || playerHeight, 1);
@@ -389,6 +474,74 @@ export function ReelsScreen({
     }, 2200);
   }, [scheduleOverlay]);
 
+  /**
+   * Fetches one rotating PeerTube page, auto-requesting the next cursor when
+   * an entire batch was already seen so fresh videos appear first.
+   */
+  const fetchPeerTubeBatch = useCallback(async (seed: string, cursor: string | null, hidden: Set<string>): Promise<ReelItem[]> => {
+    let collected: ReelItem[] = [];
+    let nextCursor = cursor;
+    let pages = 0;
+    for (;;) {
+      const feed = await fetchPeerTubeFeed({ seed, cursor: nextCursor, rotate: true, limit: 24 });
+      if (feed.reason === "UNDER_13_RESTRICTED") {
+        collected = [];
+        nextCursor = null;
+        break;
+      }
+      collected = mergeUniqueById(
+        collected,
+        (feed.items ?? []).filter((item) => !hidden.has(item.id)),
+        (item) => item.id
+      );
+      nextCursor = feed.cursor ?? null;
+      pages += 1;
+      const seen = new Set(seenIdsRef.current);
+      const unseenCount = collected.filter((item) => !seen.has(item.id)).length;
+      if (!shouldLoadNextCursor({ batchSize: collected.length, unseenCount, cursor: nextCursor, pagesFetched: pages })) break;
+    }
+    externalCursorsRef.current.peertube = nextCursor;
+    return collected;
+  }, []);
+
+  /** Same rotation/auto-paging rules for AT Protocol / Skylight short videos. */
+  const fetchAtprotoBatch = useCallback(async (seed: string, cursor: string | null, hidden: Set<string>): Promise<ReelItem[]> => {
+    let collected: ReelItem[] = [];
+    let nextCursor = cursor;
+    let pages = 0;
+    for (;;) {
+      const feed = await fetchAtprotoVideoFeed({ seed, cursor: nextCursor, rotate: true, limit: 24 });
+      if (feed.reason === "UNDER_13_RESTRICTED") {
+        collected = [];
+        nextCursor = null;
+        break;
+      }
+      const mapped: ReelItem[] = [];
+      for (const item of feed.items ?? []) {
+        if (hidden.has(item.id)) continue;
+        const mappedReel = atprotoItemToReel(item);
+        if (mappedReel) mapped.push(mappedReel);
+      }
+      collected = mergeUniqueById(collected, mapped, (item) => item.id);
+      nextCursor = feed.cursor ?? null;
+      pages += 1;
+      const seen = new Set(seenIdsRef.current);
+      const unseenCount = collected.filter((item) => !seen.has(item.id)).length;
+      if (!shouldLoadNextCursor({ batchSize: collected.length, unseenCount, cursor: nextCursor, pagesFetched: pages })) break;
+    }
+    externalCursorsRef.current.atproto = nextCursor;
+    return collected;
+  }, []);
+
+  const filterByTopic = useCallback((items: ReelItem[]): ReelItem[] => {
+    const topicNeedle = topic?.toLowerCase().replace(/^#/, "");
+    if (!topicNeedle) return items;
+    return items.filter((item) => {
+      const haystack = `${item.title ?? item.caption} ${item.tags.join(" ")}`.toLowerCase();
+      return item.tags.includes(topicNeedle) || haystack.includes(topicNeedle);
+    });
+  }, [topic]);
+
   useEffect(() => {
     let active = true;
     setLoading(true);
@@ -396,33 +549,37 @@ export function ReelsScreen({
     setIndex(0);
     activeReelIdRef.current = null;
     setGuestBlocked(false);
+    // Freeze the seen set for this batch so a reel opened moments ago keeps
+    // its position until the user rotates or reloads the feed.
+    const seenAtLoad = [...seenIdsRef.current];
+    setSeenSnapshot(seenAtLoad);
+    const seed = makeFeedSeed();
+    externalSeedRef.current = seed;
+    externalCursorsRef.current = { peertube: null, atproto: null };
     const load = async () => {
       if (authenticated) {
         setGuestQuota(null);
-        const canLoadPeerTube = Boolean(user && user.ageTier !== "UNDER_13");
-        const [base, peer, hiddenIds] = await Promise.all([
+        const canLoadExternal = Boolean(user && user.ageTier !== "UNDER_13");
+        const [base, peerHiddenIds, blueskyHiddenIds] = await Promise.all([
           fetchReels(topic ?? undefined),
-          canLoadPeerTube ? fetchPeerTubeFeed().catch(() => null) : Promise.resolve(null),
-          getReportedPeerTubeIds()
+          canLoadExternal ? getReportedPeerTubeIds() : Promise.resolve([] as string[]),
+          canLoadExternal ? getReportedBlueskyIds() : Promise.resolve([] as string[])
         ]);
-        const hidden = new Set(hiddenIds);
-        const topicNeedle = topic?.toLowerCase().replace(/^#/, "");
-        const peerItems = (peer?.items ?? []).filter((item) => {
-          if (hidden.has(item.id)) return false;
-          if (!topicNeedle) return true;
-          const haystack = `${item.title ?? item.caption} ${item.tags.join(" ")}`.toLowerCase();
-          return item.tags.includes(topicNeedle) || haystack.includes(topicNeedle);
-        });
-        return { base, peerItems };
+        if (!canLoadExternal) return { base, externalItems: [] as ReelItem[] };
+        const [peerItems, atprotoItems] = await Promise.all([
+          fetchPeerTubeBatch(seed, null, new Set(peerHiddenIds)).catch(() => [] as ReelItem[]),
+          fetchAtprotoBatch(seed, null, new Set(blueskyHiddenIds)).catch(() => [] as ReelItem[])
+        ]);
+        return { base, externalItems: filterByTopic([...peerItems, ...atprotoItems]) };
       }
       const guestId = await getGuestReelId();
       const base = await fetchReels(topic ?? undefined, guestId);
-      return { base, peerItems: [] as ReelItem[] };
+      return { base, externalItems: [] as ReelItem[] };
     };
     void load()
-      .then(({ base: { items, topics: fetchedTopics, guest }, peerItems }) => {
+      .then(({ base: { items, topics: fetchedTopics, guest }, externalItems }) => {
         if (!active) return;
-        setReels([...items, ...peerItems]);
+        setReels([...items, ...externalItems]);
         setServerTopics(fetchedTopics);
         if (Platform.OS === "web") reelScrollRef.current?.scrollTo({ y: 0, animated: false });
         if (!authenticated) {
@@ -442,7 +599,32 @@ export function ReelsScreen({
         }
       });
     return () => { active = false; };
-  }, [authenticated, topic, refreshKey, onReelsCountChange, user?.id, user?.ageTier]);
+  }, [authenticated, topic, refreshKey, rotation, onReelsCountChange, user?.id, user?.ageTier, fetchAtprotoBatch, fetchPeerTubeBatch, filterByTopic]);
+
+  /** "You're caught up · Load older": pull the next deeper cursor (or re-seed). */
+  const loadOlderExternal = useCallback(async () => {
+    if (loadingOlder) return;
+    const cursors = externalCursorsRef.current;
+    const kind: "peertube" | "atproto" = cursors.peertube ? "peertube" : cursors.atproto ? "atproto" : "peertube";
+    setLoadingOlder(kind);
+    try {
+      const cursor = cursors[kind];
+      const seed = cursor && externalSeedRef.current ? externalSeedRef.current : makeFeedSeed();
+      if (!cursor) externalSeedRef.current = seed;
+      const more = kind === "peertube"
+        ? await fetchPeerTubeBatch(seed, cursor, new Set(await getReportedPeerTubeIds()))
+        : await fetchAtprotoBatch(seed, cursor, new Set(await getReportedBlueskyIds()));
+      const mergeable = filterByTopic(more);
+      // The deeper page is fresh content: snapshot seen IDs first so it lands
+      // above the already-watched videos.
+      setSeenSnapshot(seenIdsRef.current);
+      setReels((current) => mergeUniqueById(current, mergeable, (item) => item.id));
+    } catch {
+      // Keep the current batch; the pill can be tapped again.
+    } finally {
+      setLoadingOlder(null);
+    }
+  }, [fetchAtprotoBatch, fetchPeerTubeBatch, filterByTopic, loadingOlder]);
 
   useEffect(() => {
     // Preview mode has no account to persist verification, so explain the
@@ -455,19 +637,27 @@ export function ReelsScreen({
     if (!user.ageTier || user.ageTier === "UNVERIFIED" || user.ageTier === "UNDER_13") setAgeGateVisible(true);
   }, [authenticated, user?.id, user?.ageTier]);
 
-  const peerIdKey = useMemo(
-    () => reels.filter((item) => item.source === "peertube").map((item) => item.id).join("|"),
+  const externalReelKey = useMemo(
+    () => reels
+      .filter(isExternalReel)
+      .map((item) => `${externalSlugFor(item)}:${item.id}`)
+      .sort()
+      .join("|"),
     [reels]
   );
 
   useEffect(() => {
-    if (!authenticated || !peerIdKey) {
+    if (!authenticated || !externalReelKey) {
       peerInteractionsRef.current = {};
       setPeerInteractions({});
       return;
     }
     let active = true;
-    const items = peerIdKey.split("|").map((externalId) => ({ source: "peertube" as const, externalId }));
+    const items = externalReelKey.split("|").map((entry) => {
+      const separator = entry.indexOf(":");
+      const source = entry.slice(0, separator) === "peertube" ? "peertube" as const : "bluesky" as const;
+      return { source, externalId: entry.slice(separator + 1) };
+    });
     void fetchExternalInteractionBatch(items)
       .then((result) => {
         if (!active) return;
@@ -478,7 +668,7 @@ export function ReelsScreen({
       })
       .catch(() => undefined);
     return () => { active = false; };
-  }, [authenticated, peerIdKey]);
+  }, [authenticated, externalReelKey]);
 
   // Keep the reel the viewer is currently watching anchored when an on-device
   // re-rank (mode/mood/like/not-interested) reorders or filters the list.
@@ -527,9 +717,18 @@ export function ReelsScreen({
   useEffect(() => {
     activeReelIdRef.current = reel?.id ?? null;
     reelShownAtRef.current = Date.now();
+    // Viewing an external video counts as seen: it moves to the bottom of the
+    // next batch instead of repeating. Ordering uses a frozen snapshot, so the
+    // open reel never jumps while the viewer watches it.
+    if (reel && isExternalReel(reel)) markSeen([reel.id]);
     // Moving to another Reel (or overlays closing) must never leave an old
     // PeerTube iframe alive in the background: clear the active embed first.
-    setPlayingPeerId(null);
+    const canAutoplay = Boolean(
+      authenticated && user?.ageTier && user.ageTier !== "UNVERIFIED" && user.ageTier !== "UNDER_13"
+    );
+    // AT Protocol / Skylight videos auto-play in-app when they become the
+    // active reel; PeerTube waits for an explicit tap (and age verification).
+    setPlayingPeerId(reel?.source === "atproto_video" && canAutoplay ? reel.id : null);
     pendingPeerPlayRef.current = null;
     setPaused(false);
     setSpeed(1);
@@ -537,7 +736,7 @@ export function ReelsScreen({
     setLiveComments([]);
     setViewerCount(0);
     setSomeoneTyping(false);
-  }, [reel?.id]);
+  }, [reel?.id, markSeen, authenticated, user?.ageTier]);
 
   useEffect(() => {
     if (!authenticated) return;
@@ -604,6 +803,12 @@ export function ReelsScreen({
     if (!reel) return;
     const postId = reel.id;
     if (reel.source === "peertube") return;
+    if (reel.source === "atproto_video") {
+      // External AT Protocol videos have no Vyzu view counter; just record
+      // the local open signal + tiny Watched pointer after a brief watch.
+      const timer = setTimeout(() => noteReelOpen(reel), 1200);
+      return () => clearTimeout(timer);
+    }
     const timer = setTimeout(() => {
       if (viewedRef.current.has(postId)) return;
       viewedRef.current.add(postId);
@@ -668,10 +873,11 @@ export function ReelsScreen({
       onSignIn();
       return;
     }
-    if (target.source === "peertube") {
+    if (isExternalReel(target)) {
+      const slug = externalSlugFor(target);
       const current = peerInteractionsRef.current[target.id];
       const base: ExternalInteractionSummary = current ?? {
-        source: "PEERTUBE",
+        source: slug === "peertube" ? "PEERTUBE" : "BLUESKY",
         externalId: target.id,
         vyzuLikesCount: 0,
         likedByMe: false,
@@ -685,7 +891,7 @@ export function ReelsScreen({
         vyzuLikesCount: Math.max(0, base.vyzuLikesCount + (nextLiked ? 1 : -1))
       });
       const tasteItem = tasteItemFromReel(target);
-      const request = nextLiked ? likeExternalItem("peertube", target.id) : unlikeExternalItem("peertube", target.id);
+      const request = nextLiked ? likeExternalItem(slug, target.id) : unlikeExternalItem(slug, target.id);
       void request
         .then((result) => {
           applyPeerInteraction({ ...base, likedByMe: result.likedByMe, vyzuLikesCount: result.vyzuLikesCount });
@@ -725,7 +931,7 @@ export function ReelsScreen({
   const doubleTapLike = useCallback(() => {
     popHeart();
     if (!reel) return;
-    if (reel.source === "peertube") {
+    if (isExternalReel(reel)) {
       if (!reelLiked) toggleLike(reel);
       return;
     }
@@ -739,8 +945,8 @@ export function ReelsScreen({
       onSignIn();
       return;
     }
-    if (target.source === "peertube") {
-      onNotice("Following PeerTube channels isn’t available yet — open Source to follow them there.");
+    if (isExternalReel(target)) {
+      onNotice("Following external creators isn’t available yet — open Source to follow them there.");
       return;
     }
     const next = !target.following;
@@ -772,10 +978,11 @@ export function ReelsScreen({
       onSignIn();
       return;
     }
-    if (target.source === "peertube") {
+    if (isExternalReel(target)) {
+      const slug = externalSlugFor(target);
       const current = peerInteractionsRef.current[target.id];
       const base: ExternalInteractionSummary = current ?? {
-        source: "PEERTUBE",
+        source: slug === "peertube" ? "PEERTUBE" : "BLUESKY",
         externalId: target.id,
         vyzuLikesCount: 0,
         likedByMe: false,
@@ -785,12 +992,12 @@ export function ReelsScreen({
       const nextSaved = !base.bookmarkedByMe;
       applyPeerInteraction({ ...base, bookmarkedByMe: nextSaved });
       const request = nextSaved
-        ? bookmarkExternalItem("peertube", target.id, {
+        ? bookmarkExternalItem(slug, target.id, {
             title: target.title ?? target.caption ?? null,
-            url: target.watchUrl ?? null,
+            url: target.watchUrl ?? target.originalUrl ?? target.shareUrl ?? null,
             thumbnailUrl: target.thumbnailUrl ?? null
           })
-        : unbookmarkExternalItem("peertube", target.id);
+        : unbookmarkExternalItem(slug, target.id);
       void request
         .then((result) => {
           applyPeerInteraction({ ...base, bookmarkedByMe: result.bookmarkedByMe });
@@ -815,7 +1022,7 @@ export function ReelsScreen({
   }, [applyPeerInteraction, authenticated, noteReelSaved, onNotice, onSignIn]);
 
   const shareReel = useCallback(async (target: ReelItem) => {
-    const link = target.shareUrl ?? "";
+    const link = target.shareUrl ?? target.originalUrl ?? target.watchUrl ?? "";
     const message = [target.caption, link].filter(Boolean).join("\n");
     try {
       await Share.share({ message });
@@ -829,8 +1036,12 @@ export function ReelsScreen({
       onSignIn();
       return;
     }
-    if (target.source === "peertube") {
-      if (!target.instance || !target.videoId) {
+    if (isExternalReel(target)) {
+      if (target.source === "peertube" && (!target.instance || !target.videoId)) {
+        onNotice("Comments aren’t available for this video.");
+        return;
+      }
+      if (target.source === "atproto_video" && !target.uri) {
         onNotice("Comments aren’t available for this video.");
         return;
       }
@@ -885,8 +1096,8 @@ export function ReelsScreen({
     setAgeGateVisible(false);
   }, []);
 
-  const handlePeerTubeTap = useCallback((target?: ReelItem | null) => {
-    if (!target || target.source !== "peertube") return;
+  const handleExternalTap = useCallback((target?: ReelItem | null) => {
+    if (!target || !isExternalReel(target)) return;
     if (!authenticated || !user || !user.ageTier || user.ageTier === "UNVERIFIED" || user.ageTier === "UNDER_13") {
       pendingPeerPlayRef.current = target.id;
       setAgeGateVisible(true);
@@ -897,9 +1108,10 @@ export function ReelsScreen({
     noteReelOpen(target);
   }, [authenticated, noteReelOpen, user]);
 
-  const openPeerTubeSource = useCallback((target: ReelItem) => {
-    if (target.watchUrl) {
-      void Linking.openURL(target.watchUrl).catch(() => onNotice("Could not open PeerTube for attribution."));
+  const openExternalSource = useCallback((target: ReelItem) => {
+    const destination = target.watchUrl ?? target.originalUrl ?? target.shareUrl;
+    if (destination) {
+      void Linking.openURL(destination).catch(() => onNotice("Could not open the original source."));
     }
   }, [onNotice]);
 
@@ -923,11 +1135,30 @@ export function ReelsScreen({
     }
   }, [onNotice, reportingId, signalTaste]);
 
+  /** Report an AT Protocol video: hides locally and files a Bluesky report. */
+  const reportAtprotoItem = useCallback(async (target: ReelItem) => {
+    if (target.source !== "atproto_video" || reportingId) return;
+    setReportingId(target.id);
+    setPlayingPeerId((current) => (current === target.id ? null : current));
+    setReels((current) => current.filter((item) => item.id !== target.id));
+    await rememberReportedBlueskyId(target.id);
+    signalTaste("report", tasteItemFromReel(target));
+    try {
+      await reportBlueskyPost({ id: target.id, url: target.originalUrl ?? target.shareUrl ?? undefined, reason: "BLUESKY_REPORT" });
+      onNotice("Reported. This video is hidden from your feed.");
+    } catch (cause) {
+      onNotice(cause instanceof Error ? `Hidden locally. ${cause.message}` : "Hidden locally. Moderation will retry next time.");
+    } finally {
+      setReportingId(null);
+    }
+  }, [onNotice, reportingId, signalTaste]);
   // Not interested / Hide -4: hides the card here and trains on-device taste.
   const notInterestedReel = useCallback((target: ReelItem) => {
     const key = target.source === "peertube"
       ? peerTubeItemKey(target.externalId, target.id)
-      : vyzuItemKey(target.id);
+      : target.source === "atproto_video"
+        ? blueskyItemKey(target.externalId ?? target.id)
+        : vyzuItemKey(target.id);
     if (!key) return;
     setPlayingPeerId((current) => (current === target.id ? null : current));
     updateHygiene((current) => withHiddenItem(current, key));
@@ -939,8 +1170,8 @@ export function ReelsScreen({
     const target = reel;
     const body = (rawBody ?? chatDraft).trim();
     if (!target || !body) return;
-    if (target.source === "peertube") {
-      onNotice("PeerTube videos don’t have Vyzu live chat.");
+    if (isExternalReel(target)) {
+      onNotice("External videos don’t have Vyzu live chat — use Comments instead.");
       return;
     }
     if (!authenticated) {
@@ -973,7 +1204,7 @@ export function ReelsScreen({
     setChatDraft(value);
     const socket = socketRef.current;
     const target = reel;
-    if (!target || target.source === "peertube" || !socket?.connected) return;
+    if (!target || isExternalReel(target) || !socket?.connected) return;
     if (typingEmitRef.current) clearTimeout(typingEmitRef.current);
     if (value.trim()) {
       if (localTypingReelRef.current !== target.id) {
@@ -998,7 +1229,7 @@ export function ReelsScreen({
       onSignIn();
       return;
     }
-    if (target.source === "peertube") {
+    if (isExternalReel(target)) {
       pushFloating(emoji);
       return;
     }
@@ -1183,8 +1414,21 @@ export function ReelsScreen({
                   playing={playingPeerId === reel.id}
                   dataSaver={prefs.dataSaver}
                   paused={paused || Boolean(commentsPost) || liveVisible || chatOpen || showTuner || clearMode || showLimitGate}
-                  onPlay={() => handlePeerTubeTap(reel)}
+                  onPlay={() => handleExternalTap(reel)}
                   onStop={() => setPlayingPeerId((current) => (current === reel.id ? null : current))}
+                />
+              ) : reel.source === "atproto_video" ? (
+                <AtprotoVideoPlayer
+                  key={reel.id}
+                  item={reel}
+                  variant="reel"
+                  playing={playingPeerId === reel.id}
+                  paused={paused || Boolean(commentsPost) || liveVisible || chatOpen || showTuner || clearMode || showLimitGate}
+                  muted={muted}
+                  dataSaver={prefs.dataSaver}
+                  onPlay={() => handleExternalTap(reel)}
+                  onStop={() => setPlayingPeerId((current) => (current === reel.id ? null : current))}
+                  onProgress={setProgress}
                 />
               ) : (
                 <ReelPlayer
@@ -1229,14 +1473,30 @@ export function ReelsScreen({
           </View>
         ) : null}
 
+        {reel && !clearMode && !loading && allExternalSeen ? (
+          <View pointerEvents="box-none" style={styles.caughtUpWrap}>
+            <Pressable
+              onPress={() => { void loadOlderExternal(); }}
+              style={styles.caughtUpPill}
+              accessibilityRole="button"
+              accessibilityLabel="You're caught up. Load older videos"
+            >
+              <Ionicons name="checkmark-done-outline" size={12} color="#FFFFFF" />
+              <Text style={styles.caughtUpText}>
+                {loadingOlder ? "Loading older…" : "You're caught up · Load older"}
+              </Text>
+            </Pressable>
+          </View>
+        ) : null}
+
         {reel && !clearMode ? (
           <>
             <LinearGradient colors={["rgba(0,0,0,0.52)", "transparent"]} style={styles.topScrim} pointerEvents="none" />
             <LinearGradient
-              colors={reel.source === "peertube"
+              colors={isExternalReel(reel)
                 ? ["transparent", "rgba(10,12,20,0.58)", "rgba(4,5,10,0.97)"]
                 : ["transparent", "rgba(10,12,20,0.88)"]}
-              locations={reel.source === "peertube" ? [0, 0.45, 1] : [0, 1]}
+              locations={isExternalReel(reel) ? [0, 0.45, 1] : [0, 1]}
               style={styles.bottomScrim}
               pointerEvents="none"
             />
@@ -1305,7 +1565,7 @@ export function ReelsScreen({
                   ) : (
                     <Avatar initials={reel.author.displayName.slice(0, 1).toUpperCase()} colors={paletteFor(reel.author.id)} size={44} />
                   )}
-                  {!reel.author.isSelf && reel.source !== "peertube" ? (
+                  {!reel.author.isSelf && !isExternalReel(reel) ? (
                     <View style={[styles.followBadge, reel.following && styles.followBadgeActive]}>
                       <Ionicons name={reel.following ? "checkmark" : "add"} size={12} color="#FFFFFF" />
                     </View>
@@ -1328,12 +1588,12 @@ export function ReelsScreen({
                 <Ionicons name={reelSaved ? "bookmark" : "bookmark-outline"} size={27} color={reelSaved ? colors.amber : "#FFFFFF"} />
                 <Text style={styles.railCount}>{reelSaved ? "Saved" : "Save"}</Text>
               </Pressable>
-              {reel.source === "peertube" ? (
+              {isExternalReel(reel) ? (
                 <Pressable
-                  onPress={() => { void reportPeerTubeItem(reel); }}
+                  onPress={() => { void (reel.source === "peertube" ? reportPeerTubeItem(reel) : reportAtprotoItem(reel)); }}
                   disabled={reportingId === reel.id}
                   style={styles.railAction}
-                  accessibilityLabel="Report PeerTube video"
+                  accessibilityLabel={reel.source === "peertube" ? "Report PeerTube video" : "Report AT Protocol video"}
                 >
                   <Ionicons name="flag-outline" size={24} color={reportingId === reel.id ? colors.textQuiet : "#FFFFFF"} />
                   <Text style={styles.railCount}>{reportingId === reel.id ? "…" : "Report"}</Text>
@@ -1345,19 +1605,19 @@ export function ReelsScreen({
               </Pressable>
               <Pressable
                 onPress={() => {
-                  if (reel.source === "peertube") openPeerTubeSource(reel);
+                  if (isExternalReel(reel)) openExternalSource(reel);
                   else setChatOpen(true);
                 }}
                 style={styles.railAction}
-                accessibilityRole={reel.source === "peertube" ? "link" : "button"}
-                accessibilityLabel={reel.source === "peertube" ? "Open PeerTube source for license attribution" : "Open reel sound info"}
+                accessibilityRole={isExternalReel(reel) ? "link" : "button"}
+                accessibilityLabel={isExternalReel(reel) ? "Open original source for attribution" : "Open reel sound info"}
               >
                 <View style={styles.recordOuter}>
-                  <View style={[styles.recordInner, reel.source === "peertube" && styles.recordInnerSource]}>
-                    <Ionicons name={reel.source === "peertube" ? "open-outline" : "musical-note"} size={reel.source === "peertube" ? 11 : 13} color="#FFFFFF" />
+                  <View style={[styles.recordInner, isExternalReel(reel) && styles.recordInnerSource]}>
+                    <Ionicons name={isExternalReel(reel) ? "open-outline" : "musical-note"} size={isExternalReel(reel) ? 11 : 13} color="#FFFFFF" />
                   </View>
                 </View>
-                <Text style={styles.railCount}>{reel.source === "peertube" ? "Source" : "Sound"}</Text>
+                <Text style={styles.railCount}>{isExternalReel(reel) ? "Source" : "Sound"}</Text>
               </Pressable>
             </View>
 
@@ -1387,9 +1647,16 @@ export function ReelsScreen({
                 ) : null}
                 {reel.source === "peertube" ? (
                   playingPeerId === reel.id ? null : (
-                    <Pressable onPress={() => handlePeerTubeTap(reel)} style={styles.peerTubePill} accessibilityRole="button" accessibilityLabel="Play this PeerTube video inside Vyzu">
+                    <Pressable onPress={() => handleExternalTap(reel)} style={styles.peerTubePill} accessibilityRole="button" accessibilityLabel="Play this PeerTube video inside Vyzu">
                       <Ionicons name="play-circle-outline" size={14} color="#FDE68A" />
                       <Text style={styles.chatPillText}>Play in Vyzu · {reel.instance ?? "PeerTube"}</Text>
+                    </Pressable>
+                  )
+                ) : reel.source === "atproto_video" ? (
+                  playingPeerId === reel.id ? null : (
+                    <Pressable onPress={() => handleExternalTap(reel)} style={styles.peerTubePill} accessibilityRole="button" accessibilityLabel="Play this AT Protocol video inside Vyzu">
+                      <Ionicons name="play-circle-outline" size={14} color="#FDE68A" />
+                      <Text style={styles.chatPillText}>Play in Vyzu · AT Protocol</Text>
                     </Pressable>
                   )
                 ) : (
@@ -1419,7 +1686,13 @@ export function ReelsScreen({
                       <Text style={styles.peerTubeBadgeText}>{reel.attribution ?? `@${reel.author.displayName} · via PeerTube`}</Text>
                     </View>
                   ) : null}
-                  {!reel.author.isSelf && reel.source !== "peertube" ? (
+                  {reel.source === "atproto_video" ? (
+                    <View style={styles.peerTubeBadge} accessibilityLabel="AT Protocol video attribution">
+                      <Ionicons name="videocam-outline" size={11} color="#FDE68A" />
+                      <Text style={styles.peerTubeBadgeText}>{reel.attribution ?? `@${reel.author.displayName} · via AT Protocol / Bluesky`}</Text>
+                    </View>
+                  ) : null}
+                  {!reel.author.isSelf && !isExternalReel(reel) ? (
                     <Pressable onPress={() => toggleFollow(reel)} style={[styles.followPill, reel.following && styles.followingPill]}>
                       <Text style={styles.followText}>{reel.following ? "Following" : "Follow"}</Text>
                     </Pressable>
@@ -1429,10 +1702,12 @@ export function ReelsScreen({
                 {reel.tags.length ? (
                   <Text numberOfLines={1} style={styles.reelTags}>{reel.tags.slice(0, 5).map((tag) => `#${tag}`).join("  ")}</Text>
                 ) : null}
-                <View style={styles.soundRow}>
-                  <Ionicons name="musical-note" size={12} color="#FFFFFF" />
-                  <Text numberOfLines={1} style={styles.soundText}>{reel.sound}</Text>
-                </View>
+                {reel.sound && !isExternalReel(reel) ? (
+                  <View style={styles.soundRow}>
+                    <Ionicons name="musical-note" size={12} color="#FFFFFF" />
+                    <Text numberOfLines={1} style={styles.soundText}>{reel.sound}</Text>
+                  </View>
+                ) : null}
                 <View style={styles.progressRow}>
                   <View style={styles.reelProgress}><View style={[styles.reelProgressFill, { width: `${Math.round(progress * 100)}%` }]} /></View>
                   <Text style={styles.viewsLabel}>{formatCount(reel.views)} views</Text>
@@ -1559,15 +1834,22 @@ export function ReelsScreen({
         onSend={() => { void submitComment(); }}
         onClose={closeComments}
       />
-      {externalCommentsTarget && externalCommentsTarget.instance && externalCommentsTarget.videoId ? (() => {
+      {externalCommentsTarget ? (() => {
         const target = externalCommentsTarget;
+        const isPeerTube = target.source === "peertube" && Boolean(target.instance) && Boolean(target.videoId);
+        const isAtproto = target.source === "atproto_video" && Boolean(target.uri);
+        if (!isPeerTube && !isAtproto) return null;
         const sheetProps: ExternalCommentsSheetProps = {
           visible: true,
           onClose: () => setExternalCommentsTarget(null),
-          source: "peertube",
+          source: isPeerTube ? "peertube" : "bluesky",
           externalId: target.id,
-          origin: { kind: "peertube", instance: target.instance!, videoId: target.videoId! },
-          title: target.title ?? target.caption ?? "PeerTube video",
+          origin: isPeerTube
+            ? { kind: "peertube", instance: target.instance!, videoId: target.videoId! }
+            : { kind: "bluesky", uri: target.uri! },
+          title: isPeerTube
+            ? target.title ?? target.caption ?? "PeerTube video"
+            : target.attribution ?? target.title ?? target.caption ?? "AT Protocol video",
           authenticated,
           onSignIn,
           onCountChange: ({ vyzu }) => {
@@ -1669,6 +1951,9 @@ const styles = StyleSheet.create({
   peerTubeBadge: { flexDirection: "row", alignItems: "center", gap: 4, paddingHorizontal: 7, paddingVertical: 3, borderRadius: 7, backgroundColor: "rgba(9,9,11,0.62)", borderWidth: 1, borderColor: "rgba(253,230,138,0.55)" },
   peerTubeBadgeText: { color: "#FDE68A", fontSize: 8.5, fontWeight: "800", letterSpacing: 0.1 },
   peerTubePill: { position: "absolute", left: 14, bottom: 132, zIndex: 8, flexDirection: "row", alignItems: "center", gap: 6, height: 32, paddingHorizontal: 11, borderRadius: 99, backgroundColor: "rgba(9,9,11,0.62)", borderWidth: 1, borderColor: "rgba(253,230,138,0.4)" },
+  caughtUpWrap: { position: "absolute", top: 62, left: 0, right: 0, zIndex: 9, alignItems: "center" },
+  caughtUpPill: { flexDirection: "row", alignItems: "center", gap: 5, paddingHorizontal: 12, paddingVertical: 6, borderRadius: 99, backgroundColor: "rgba(9,9,11,0.72)", borderWidth: 1, borderColor: "rgba(255,255,255,0.24)" },
+  caughtUpText: { color: "#FFFFFF", fontSize: 10, fontWeight: "700" },
   reelCaption: { color: "#FFFFFF", fontSize: 12, lineHeight: 17, fontWeight: "600", marginBottom: 5, textShadowColor: "rgba(0,0,0,0.5)", textShadowRadius: 8 },
   reelTags: { color: "#A5F3FC", fontSize: 10, fontWeight: "700", marginBottom: 6 },
   soundRow: { flexDirection: "row", alignItems: "center", gap: 5 },

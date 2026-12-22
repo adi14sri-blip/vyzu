@@ -37,7 +37,11 @@ export function ReelPlayer({
   onProgress: (fraction: number) => void;
 }) {
   const [uri, setUri] = useState<string | null>(() =>
-    reel.source === "pixelfed" && reel.video.playbackUrl ? absoluteApiUrl(reel.video.playbackUrl) : null
+    reel.source === "atproto_video"
+      ? reel.playlistUrl ?? reel.video.playbackUrl ?? null
+      : reel.source === "pixelfed" && reel.video.playbackUrl
+        ? absoluteApiUrl(reel.video.playbackUrl)
+        : null
   );
   const [resolving, setResolving] = useState(false);
   const [failed, setFailed] = useState(false);
@@ -47,6 +51,12 @@ export function ReelPlayer({
     setFailed(false);
     if (reel.source === "peertube") {
       setUri(null);
+      setResolving(false);
+      return () => { cancelled = true; };
+    }
+    if (reel.source === "atproto_video") {
+      // Direct AT Protocol HLS/MP4 playlist URL (already validated by the backend).
+      setUri(reel.playlistUrl ?? reel.video.playbackUrl ?? null);
       setResolving(false);
       return () => { cancelled = true; };
     }
@@ -72,7 +82,7 @@ export function ReelPlayer({
         if (!cancelled) setResolving(false);
       });
     return () => { cancelled = true; };
-  }, [reel.id, reel.source, reel.video.assetId, reel.video.playbackUrl]);
+  }, [reel.id, reel.source, reel.playlistUrl, reel.video.assetId, reel.video.playbackUrl]);
 
   const thumbnail = reel.thumbnailUrl ?? reel.video.previewUrl ?? null;
   if (reel.source === "peertube") {
